@@ -386,6 +386,24 @@
     .omr-flag { cursor: pointer; text-align: center; font-size: 12px; opacity: 0.45; }
     .omr-flag.on { opacity: 1; color: #dc2626; }
 
+
+    /* ---------- V2.9 EXTRA FEATURES (AUDIO, CALIBRATION, TOOLS) ---------- */
+    .audio-drawer {
+      margin: 0 0 14px; padding: 10px 14px; border-radius: 12px;
+      background: var(--surface); border: 1px solid var(--border);
+      display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap;
+      font-size: 12.5px;
+    }
+    .cal-grid {
+      display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; margin: 10px 0 14px;
+    }
+    @media (max-width: 640px) { .cal-grid { grid-template-columns: repeat(2, 1fr); } }
+    .cal-box {
+      border: 1px solid var(--border); border-radius: 10px; padding: 10px; background: var(--surface-2);
+      font-size: 12px;
+    }
+    .cal-box strong { display: block; font-size: 14px; margin-top: 2px; }
+
     /* ---------- MODALS ---------- */
     .modal-backdrop {
       position: fixed; inset: 0; background: rgba(2, 6, 23, 0.65); z-index: 90;
@@ -503,6 +521,7 @@
     </div>
 
     <div class="topbar-right">
+      <button class="btn btn-sm" id="btn-tools">Tools</button>
       <button class="btn btn-sm" id="btn-cloud-link">Cloud Link</button>
       <button class="btn btn-sm" id="btn-open-photos">UI Photos</button>
       <button class="btn btn-sm" id="btn-theme">Dark Mode</button>
@@ -511,6 +530,21 @@
   </header>
 
   <main class="main-wrap">
+    <!-- OPTIONAL COLLAPSIBLE FOCUS AUDIO DRAWER -->
+    <div class="audio-drawer hidden" id="focus-audio-drawer">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+        <strong>Focus Audio</strong>
+        <button class="btn btn-sm" id="aud-toggle">Play Ambient</button>
+        <select id="aud-preset" style="padding:5px 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:12px;">
+          <option value="brown">Brown Noise (Cabin)</option>
+          <option value="pink">Pink Noise (Soft Rain)</option>
+          <option value="alpha">40 Hz Focus Tone</option>
+        </select>
+        <input id="aud-yt" type="text" placeholder="Optional YouTube link..." style="width:190px;padding:5px 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:12px;" />
+      </div>
+      <button class="btn btn-sm" id="aud-hide">Hide</button>
+    </div>
+
     <!-- HOME VIEW -->
     <div id="home-view">
       <div class="hero-strip">
@@ -522,7 +556,7 @@
         <div class="stat-card" id="card-l2">
           <h3>Level 2: Advanced Series</h3>
           <div class="big" id="l2-status-text">🔒 Locked</div>
-          <div style="font-size:12px;color:var(--muted);margin-top:6px;">Unlocks after Level 1 completion (or Admin override).</div>
+          <div style="font-size:12px;color:var(--muted);margin-top:6px;" id="l2-handoff-note">Unlocks after Level 1 completion (or Admin override).</div>
         </div>
         <div class="stat-card" id="card-schedule">
           <h3>Personal Schedule (+1 Day Offset)</h3>
@@ -1648,13 +1682,17 @@
     att.score = score;
     att.lastStats = { right, wrong, blank, total: questions.length, date: new Date().toLocaleString() };
     state.historyLog = state.historyLog || [];
+    const slotTag = getCurrentSlotLabel();
     state.historyLog.unshift({
       code: activeTest.code,
       label: activeTest.label,
       subject: activeTest.subject,
+      user: session.username || 'Guest',
+      slot: slotTag,
       score, right, wrong, blank, total: questions.length,
       date: new Date().toLocaleString()
     });
+    pushUserAttemptCloud(activeTest.code, att, state.historyLog[0]);
     saveState();
     clearInterval(examTimer);
     const sConf100 = Object.values(att.conf).filter((c) => c === '100').length;
@@ -1666,6 +1704,7 @@
         <h3>Result Analysis — ${activeTest.label}</h3>
         <button class="btn btn-sm" id="m-close">Close</button>
       </div>
+      <div style="margin-bottom:10px;">${buildCalibrationHtml(activeTest.code, questions, att)}</div>
       <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px;">
         <div class="stat-card"><h3>Score</h3><div class="big">${score}</div></div>
         <div class="stat-card"><h3>Correct</h3><div class="big" style="color:#15803d;">${right}</div></div>
@@ -1738,6 +1777,7 @@
           <input type="checkbox" id="adm-l2" ${state.level2Unlocked ? 'checked' : ''} /> Unlock Level 2 (Admin Override)
         </label>
         <div style="display:flex;gap:8px;">
+          <button class="btn btn-sm" id="adm-edit-q">Edit Single Q</button>
           <button class="btn btn-danger btn-sm" id="adm-clear">Clear Test Qs</button>
           <button class="btn btn-primary" id="adm-save">Save &amp; Format Questions</button>
         </div>
@@ -1794,7 +1834,12 @@
         <span id="duel-code-val">${state.duelCode}</span>
         <button class="btn btn-sm btn-primary" id="btn-copy-duel">Copy Code</button>
       </div>
-      <div style="margin-top:16px;">
+      <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
+        <input id="duel-join-in" type="text" placeholder="Paste friend's duel room code..." style="flex:1;min-width:190px;padding:8px 11px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:13px;" />
+        <button class="btn btn-sm btn-gold" id="btn-join-duel">Join Room</button>
+      </div>
+      <div id="duel-delta-strip" style="margin-top:12px;">${buildDuelDeltaHtml()}</div>
+      <div style="margin-top:14px;">
         <h4 style="margin:0 0 8px;font-size:13px;">Competition History &amp; Live Progress</h4>
         <table class="tbl">
           <thead><tr><th>Participant</th><th>Test</th><th>Score</th><th>Status</th></tr></thead>
@@ -1809,6 +1854,27 @@
       navigator.clipboard?.writeText(state.duelCode);
       $('btn-copy-duel').textContent = 'Copied!';
       setTimeout(() => { if ($('btn-copy-duel')) $('btn-copy-duel').textContent = 'Copy Code'; }, 1200);
+    });
+    $('btn-join-duel').addEventListener('click', async () => {
+      const code = ($('duel-join-in')?.value || '').trim().toUpperCase();
+      if (!code) return;
+      if (duelChannel && sb) {
+        try { sb.removeChannel(duelChannel); } catch {}
+        duelChannel = null;
+      }
+      state.duelCode = code;
+      saveState();
+      $('duel-code-val').textContent = code;
+      liveDuelRows = {};
+      await fetchLiveDuelSnapshot();
+      subscribeDuelRealtime();
+      const tbody = document.getElementById('duel-live-tbody');
+      if (tbody) tbody.innerHTML = buildDuelRowsHtml();
+      const delta = document.getElementById('duel-delta-strip');
+      if (delta) delta.innerHTML = buildDuelDeltaHtml();
+      if (activeTest && !$('test-view').classList.contains('hidden')) {
+        renderOMR();
+      }
     });
   });
 
@@ -2210,6 +2276,251 @@
   updateCloudLinkButton();
   startTicker();
   pullPortalStateFromCloud(false);
+
+  /* ---------- V2.9 FEATURES: CALIBRATION, PER-USER SYNC, DUEL DELTA, EDITOR, PRINT, BACKUP, AUDIO ---------- */
+  function getCurrentSlotLabel() {
+    const mins = new Date().getHours() * 60 + new Date().getMinutes();
+    if (mins >= 450 && mins <= 510) return 'Morning Sharp (07:30-08:30)';
+    if (mins >= 1320 && mins <= 1380) return 'Night Penalty (22:00-23:00)';
+    return 'Practice / Archive';
+  }
+
+  function buildCalibrationHtml(code, questions, att) {
+    const bands = ['100', '75', '50', '0'];
+    const boxes = bands.map((b) => {
+      let total = 0, right = 0, wrong = 0;
+      questions.forEach((q, i) => {
+        const n = i + 1;
+        if (att.conf[n] === b) {
+          const u = (att.answers[n] || '').toLowerCase();
+          const k = (q.answer || '').toLowerCase();
+          if (u) {
+            total++;
+            if (k && u === k) right++;
+            else if (k) wrong++;
+          }
+        }
+      });
+      const acc = total ? Math.round((right / total) * 100) + '%' : '—';
+      return `<div class="cal-box"><span class="pill">${b}% Conf</span><strong>${acc}</strong><span style="color:var(--muted);">${right}R / ${wrong}W (${total})</span></div>`;
+    }).join('');
+    return `<div class="cal-grid">${boxes}</div>`;
+  }
+
+  function buildDuelDeltaHtml() {
+    const rows = Object.values(liveDuelRows);
+    const p = rows.find((r) => (r.username || '').toLowerCase().includes('pailot')) || { attempted: 0, total: 50, score: 0 };
+    const f = rows.find((r) => (r.username || '').toLowerCase() === 'friendofmine') || { attempted: 0, total: 50, score: 0 };
+    const delta = (p.attempted || 0) - (f.attempted || 0);
+    const hist = state.historyLog || [];
+    const wins = hist.filter((h) => h.score > 0).length;
+    return `
+      <div class="cal-grid" style="grid-template-columns:repeat(3,1fr);margin:0;">
+        <div class="cal-box"><span>Attempt Delta (PM vs Friend)</span><strong>${delta >= 0 ? '+' + delta : delta}</strong></div>
+        <div class="cal-box"><span>Score Gap</span><strong>${((p.score || 0) - (f.score || 0)).toFixed(2)}</strong></div>
+        <div class="cal-box"><span>Logged Submissions</span><strong>${hist.length} (${wins} +ve)</strong></div>
+      </div>
+    `;
+  }
+
+  async function pushUserAttemptCloud(testCode, att, historyEntry) {
+    if (!sb || !session.username || session.role === 'guest') return;
+    try {
+      await sb.from('sfg_portal_state').upsert({
+        id: `user_${session.username.toLowerCase()}_${testCode}`,
+        data: { username: session.username, testCode, attempt: att, latestHistory: historyEntry },
+        updated_at: new Date().toISOString()
+      });
+    } catch (e) { console.warn('Per-user cloud sync error:', e); }
+  }
+
+  // Update Level 2 handoff note with top Level 1 blind spots
+  const _origShowHome = showHome;
+  showHome = function() {
+    _origShowHome();
+    const note = $('l2-handoff-note');
+    if (note) {
+      let blind = 0;
+      SCHEDULE.forEach((t) => {
+        const att = state.attemptsByCode[t.code];
+        const qs = state.questionsByCode[t.code] || [];
+        if (!att) return;
+        qs.forEach((q, i) => {
+          const n = i + 1;
+          const u = (att.answers[n] || '').toLowerCase();
+          const k = (q.answer || '').toLowerCase();
+          if ((u && k && u !== k && att.conf[n] === '100') || att.conf[n] === '0') blind++;
+        });
+      });
+      note.textContent = `Unlocks after Level 1 completion (or Admin override) · Blind spots queued: ${blind}`;
+    }
+  };
+
+  // Single-question editor inside Admin modal
+  document.addEventListener('click', (e) => {
+    if (e.target && e.target.id === 'adm-edit-q') {
+      const code = $('adm-code')?.value;
+      const list = state.questionsByCode[code] || [];
+      if (!list.length) { alert('No questions in this test yet.'); return; }
+      const qIdx = Math.max(0, (parseInt(prompt(`Question number (1-${list.length}):`, '1'), 10) || 1) - 1);
+      const q = list[Math.min(qIdx, list.length - 1)];
+      const stem = prompt('Edit Question Stem:', q.stem);
+      if (stem === null) return;
+      const ans = prompt('Edit Answer (a/b/c/d):', q.answer || 'a');
+      const exp = prompt('Edit Explanation:', q.explanation || '');
+      q.stem = stem;
+      if (ans !== null) q.answer = ans.trim().toLowerCase();
+      if (exp !== null) q.explanation = exp;
+      saveState();
+      if (activeTest?.code === code) renderTestWorkspace();
+      alert('Question updated.');
+    }
+  });
+
+  // Tools Modal: Calibration, Warm-Up Queue, Print Sheet, JSON Backup/Restore, Focus Audio
+  $('btn-tools').addEventListener('click', () => {
+    const warmCount = SCHEDULE.reduce((acc, t) => {
+      const att = state.attemptsByCode[t.code];
+      const qs = state.questionsByCode[t.code] || [];
+      if (!att) return acc;
+      return acc + qs.filter((q, i) => {
+        const n = i + 1;
+        const u = (att.answers[n] || '').toLowerCase();
+        const k = (q.answer || '').toLowerCase();
+        return (u && k && u !== k) || att.conf[n] === '50' || att.conf[n] === '0' || att.flags[n];
+      }).length;
+    }, 0);
+    const aggAtt = { answers: {}, conf: {} };
+    const aggQs = [];
+    SCHEDULE.forEach((t) => {
+      const att = state.attemptsByCode[t.code];
+      const qs = state.questionsByCode[t.code] || [];
+      if (!att) return;
+      qs.forEach((q, i) => {
+        const idx = aggQs.length + 1;
+        aggQs.push(q);
+        aggAtt.answers[idx] = att.answers[i + 1];
+        aggAtt.conf[idx] = att.conf[i + 1];
+      });
+    });
+    openModal(`
+      <div class="modal-head">
+        <h3>Portal Tools &amp; Analytics</h3>
+        <button class="btn btn-sm" id="m-close">Close</button>
+      </div>
+      <div style="font-size:12.5px;font-weight:700;margin-bottom:4px;">Confidence Calibration (All Tests)</div>
+      ${buildCalibrationHtml('ALL', aggQs, aggAtt)}
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;margin-top:12px;">
+        <button class="btn" id="tl-warmup">Warm-Up Drill (${warmCount} Qs)</button>
+        <button class="btn" id="tl-audio">Toggle Focus Audio Drawer</button>
+        <button class="btn" id="tl-print">Print / PDF Current Test</button>
+        <button class="btn" id="tl-export">Export JSON Backup</button>
+        <button class="btn" id="tl-import" style="grid-column:1 / -1;">Import JSON Backup</button>
+      </div>
+      <input type="file" id="tl-backup-file" accept=".json,application/json" class="hidden" />
+    `);
+    $('m-close').addEventListener('click', closeModal);
+    $('tl-audio').addEventListener('click', () => {
+      $('focus-audio-drawer').classList.toggle('hidden');
+      closeModal();
+    });
+    $('tl-print').addEventListener('click', () => { closeModal(); window.print(); });
+    $('tl-export').addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify(state, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `pailot_sfg_2027_backup_${new Date().toISOString().slice(0,10)}.json`;
+      a.click();
+    });
+    $('tl-import').addEventListener('click', () => $('tl-backup-file').click());
+    $('tl-backup-file').addEventListener('change', (e) => {
+      const f = e.target.files?.[0];
+      if (!f) return;
+      const r = new FileReader();
+      r.onload = () => {
+        try {
+          const parsed = JSON.parse(r.result);
+          if (parsed && typeof parsed === 'object') {
+            state = Object.assign({}, state, parsed);
+            saveState();
+            applyTheme(state.theme || 'light');
+            applyPhotos();
+            showHome();
+            closeModal();
+          }
+        } catch { alert('Invalid backup JSON.'); }
+      };
+      r.readAsText(f);
+    });
+    $('tl-warmup').addEventListener('click', () => {
+      const queue = [];
+      SCHEDULE.forEach((t) => {
+        const att = state.attemptsByCode[t.code];
+        const qs = state.questionsByCode[t.code] || [];
+        if (!att) return;
+        qs.forEach((q, i) => {
+          const n = i + 1;
+          const u = (att.answers[n] || '').toLowerCase();
+          const k = (q.answer || '').toLowerCase();
+          if ((u && k && u !== k) || att.conf[n] === '50' || att.conf[n] === '0' || att.flags[n]) {
+            queue.push(Object.assign({}, q, { stem: `[${t.label} Q.${n}] ` + q.stem }));
+          }
+        });
+      });
+      if (!queue.length) { alert('No warm-up questions queued yet.'); return; }
+      state.questionsByCode['WARMUP'] = queue;
+      saveState();
+      closeModal();
+      activeTest = { num: 0, code: 'WARMUP', subject: 'Revision Tests', date: new Date().toISOString().slice(0,10), syllabus: 'Mistakes & Low Confidence', label: 'Warm-Up Drill' };
+      ensureAttempt('WARMUP');
+      currentPageIdx = 0;
+      $('home-view').classList.add('hidden');
+      $('test-view').classList.remove('hidden');
+      $('active-test-heading').textContent = 'Warm-Up Drill [WARMUP]';
+      renderTestWorkspace();
+    });
+  });
+
+  // WebAudio ambient generator (zero external assets)
+  let _audioCtx = null, _audioNode = null, _audioPlaying = false;
+  $('aud-hide').addEventListener('click', () => $('focus-audio-drawer').classList.add('hidden'));
+  $('aud-toggle').addEventListener('click', () => {
+    if (_audioPlaying) {
+      try { _audioCtx.close(); } catch {}
+      _audioCtx = null; _audioPlaying = false;
+      $('aud-toggle').textContent = 'Play Ambient';
+      return;
+    }
+    const Ctx = window.AudioContext || window.webkitAudioContext;
+    if (!Ctx) return;
+    _audioCtx = new Ctx();
+    const preset = $('aud-preset').value;
+    if (preset === 'alpha') {
+      const osc = _audioCtx.createOscillator();
+      const gain = _audioCtx.createGain();
+      osc.frequency.value = 40;
+      gain.gain.value = 0.04;
+      osc.connect(gain).connect(_audioCtx.destination);
+      osc.start();
+    } else {
+      const bufSize = _audioCtx.sampleRate * 2;
+      const buf = _audioCtx.createBuffer(1, bufSize, _audioCtx.sampleRate);
+      const out = buf.getChannelData(0);
+      let last = 0;
+      for (let i = 0; i < bufSize; i++) {
+        const white = Math.random() * 2 - 1;
+        out[i] = preset === 'brown' ? (last = (last + 0.02 * white) / 1.02) : (last = (last + 0.12 * white) / 1.12);
+        out[i] *= preset === 'brown' ? 0.55 : 0.25;
+      }
+      const src = _audioCtx.createBufferSource();
+      src.buffer = buf; src.loop = true;
+      src.connect(_audioCtx.destination);
+      src.start();
+    }
+    _audioPlaying = true;
+    $('aud-toggle').textContent = 'Stop Ambient';
+  });
+
 })();
 </script>
 </body>
