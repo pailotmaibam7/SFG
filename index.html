@@ -3,6 +3,9 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-title" content="SFG 2027" />
   <title>Pailot Maibam — SFG 2027 Dedicated Portal</title>
   <style>
     :root {
@@ -427,6 +430,18 @@
     table.tbl { width: 100%; border-collapse: collapse; font-size: 12.5px; }
     table.tbl th, table.tbl td { padding: 8px 10px; border-bottom: 1px solid var(--border); text-align: left; }
     table.tbl th { font-size: 11px; text-transform: uppercase; letter-spacing: 0.5px; color: var(--muted); }
+    .sfg-toast-wrap {
+      position: fixed; right: 16px; bottom: 16px; z-index: 140;
+      display: flex; flex-direction: column; gap: 8px; pointer-events: none; max-width: 340px;
+    }
+    .sfg-toast {
+      padding: 10px 14px; border-radius: 10px; font-size: 12.5px; font-weight: 600;
+      background: #0f172a; color: #f8fafc; border: 1px solid rgba(255,255,255,0.16);
+      box-shadow: 0 8px 24px rgba(15,23,42,0.22);
+    }
+    .sfg-build-stamp {
+      text-align: center; font-size: 11px; color: var(--muted); padding: 14px 18px 22px;
+    }
   </style>
   <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
 </head>
@@ -518,6 +533,7 @@
       </nav>
       <span class="pill pill-green" id="slot-indicator">Morning Slot: 07:30–08:30 AM</span>
       <span class="pill hidden" id="timer-pill">⏱ 60:00</span>
+      <span class="pill hidden" id="duel-delta-pill">Duel: —</span>
     </div>
 
     <div class="topbar-right">
@@ -634,7 +650,9 @@
     </div>
   </main>
 
+  <footer class="sfg-build-stamp">PAILOT TECH PORTAL · SFG 2027 v6.2 · Auto-Timeout Ready</footer>
 </section>
+<div class="sfg-toast-wrap" id="sfg-toast-wrap"></div>
 
 <!-- ==================== MODALS ==================== -->
 <div class="modal-backdrop hidden" id="modal-backdrop">
@@ -862,6 +880,34 @@
       el.style.color = 'var(--muted)';
       el.textContent = 'Last cloud sync: ' + _lastCloudSyncLabel;
     }
+  }
+
+  function showSyncToast(msg) {
+    const wrap = document.getElementById('sfg-toast-wrap');
+    if (!wrap || !msg) return;
+    const el = document.createElement('div');
+    el.className = 'sfg-toast';
+    el.textContent = msg;
+    wrap.appendChild(el);
+    setTimeout(() => { el.remove(); }, 3200);
+  }
+
+  function updateDuelDeltaPill() {
+    const pill = document.getElementById('duel-delta-pill');
+    if (!pill) return;
+    if (!state.duelCode || session.role === 'guest' || !session.username) {
+      pill.classList.add('hidden');
+      return;
+    }
+    const rows = getScopedDuelRows();
+    const meKey = getDuelActorName().toLowerCase();
+    const myIdx = rows.findIndex((r) => String(r.username || '').toLowerCase() === meKey);
+    const opp = getOpponentDuelRow();
+    if (myIdx === -1 && !opp) { pill.classList.add('hidden'); return; }
+    const meRow = myIdx >= 0 ? rows[myIdx] : { score: 0 };
+    const gap = opp ? (Number(meRow.score || 0) - Number(opp.score || 0)).toFixed(2) : '0.00';
+    pill.textContent = `Rank #${myIdx >= 0 ? myIdx + 1 : 1} · Gap ${Number(gap) >= 0 ? '+' + gap : gap}`;
+    pill.classList.remove('hidden');
   }
 
   function buildCloudStatePayload() {
@@ -2083,6 +2129,13 @@
       else if (k) wrong++;
     });
     const score = +(right * 2 - wrong * 0.66).toFixed(2);
+    att.initialWrong = att.initialWrong || {};
+    questions.forEach((q, i) => {
+      const n = i + 1;
+      const u = String(att.answers?.[n] || '').toLowerCase();
+      const k = String(q.answer || '').toLowerCase();
+      if (u && k && u !== k) att.initialWrong[n] = true;
+    });
     att.submitted = true;
     att.score = score;
     att.lastStats = { right, wrong, blank, total: questions.length, date: new Date().toLocaleString() };
@@ -2107,7 +2160,10 @@
     openModal(`
       <div class="modal-head">
         <h3>Result Analysis — ${activeTest.label}</h3>
-        <button class="btn btn-sm" id="m-close">Close</button>
+        <div style="display:flex;align-items:center;gap:6px;">
+          <span class="pill pill-amber" id="wr-timer-pill">⏱ ${String(Math.floor((sess.secondsLeft || 0) / 60)).padStart(2, '0')}:${String((sess.secondsLeft || 0) % 60).padStart(2, '0')}</span>
+          <button class="btn btn-sm" id="m-close">Close</button>
+        </div>
       </div>
       <div style="margin-bottom:10px;">${buildCalibrationHtml(activeTest.code, questions, att)}</div>
       <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px;">
@@ -2121,7 +2177,11 @@
         <button class="btn" id="m-home">Back to Home</button>
       </div>
     `);
-    $('m-close').addEventListener('click', closeModal);
+    $('m-close').addEventListener('click', () => {
+      if (_wrongRepracticeSession?.timerId) clearInterval(_wrongRepracticeSession.timerId);
+      _wrongRepracticeSession = null;
+      closeModal();
+    });
     $('m-reattempt').addEventListener('click', () => {
       const c = activeTest.code;
       closeModal();
@@ -2446,13 +2506,33 @@
     });
   }
 
+  function getSecondsPerQuestion(code) {
+    const t = SCHEDULE.find((x) => x.code === code);
+    return t && t.subject === 'CSAT' ? 90 : 72; // 60m for 50Q GS (72s/Q), 90s/Q for CSAT
+  }
+
   function repracticeTest(code) {
     const t = SCHEDULE.find((x) => x.code === code);
     if (!t) return;
-    if (!confirm(`Start a fresh Repractice attempt for ${t.label} [${code}]? (Your previous score stays saved in History.)`)) return;
-    state.attemptsByCode[code] = { answers: {}, conf: {}, flags: {}, elim: {}, submitted: false, score: 0 };
+    const qCount = (state.questionsByCode?.[code] || []).length || 50;
+    const secs = qCount * getSecondsPerQuestion(code);
+    if (!confirm(`Start a fresh Repractice attempt for ${t.label} [${code}] (${qCount} Qs · ${Math.ceil(secs / 60)} min)?`)) return;
+    const prevAtt = state.attemptsByCode[code] || {};
+    const preservedWrong = Object.assign({}, prevAtt.initialWrong || {});
+    Object.keys(prevAtt.answers || {}).forEach((k) => {
+      const q = (state.questionsByCode?.[code] || [])[Number(k) - 1];
+      if (q && prevAtt.answers[k] && String(prevAtt.answers[k]).toLowerCase() !== String(q.answer || '').toLowerCase()) {
+        preservedWrong[k] = true;
+      }
+    });
+    state.attemptsByCode[code] = { answers: {}, conf: {}, flags: {}, elim: {}, initialWrong: preservedWrong, submitted: false, score: 0 };
     saveState();
     openTest(code);
+    clearInterval(examTimer);
+    timerRunning = false;
+    examSecondsLeft = secs;
+    paintTimerReadout();
+    startExamTimer();
   }
 
 
@@ -2487,13 +2567,33 @@
       alert(`No wrong questions found for ${t?.label || code} [${code}].`);
       return;
     }
+    const perQ = getSecondsPerQuestion(code);
     _wrongRepracticeSession = {
       sourceCode: code,
       indices: wrongIndices,
       cursor: 0,
       answers: {},
-      movedToRevision: []
+      movedToRevision: [],
+      secondsLeft: wrongIndices.length * perQ,
+      timerId: null
     };
+    clearInterval(_wrongRepracticeSession.timerId);
+    _wrongRepracticeSession.timerId = setInterval(() => {
+      if (!_wrongRepracticeSession) return;
+      if (_wrongRepracticeSession.secondsLeft > 0) {
+        _wrongRepracticeSession.secondsLeft--;
+        const el = document.getElementById('wr-timer-pill');
+        if (el) {
+          const m = String(Math.floor(_wrongRepracticeSession.secondsLeft / 60)).padStart(2, '0');
+          const s = String(_wrongRepracticeSession.secondsLeft % 60).padStart(2, '0');
+          el.textContent = `⏱ ${m}:${s}`;
+        }
+      } else {
+        clearInterval(_wrongRepracticeSession.timerId);
+        closeModal();
+        openRevisionModal(null, code);
+      }
+    }, 1000);
     renderWrongRepracticeStep();
   }
 
@@ -2557,8 +2657,9 @@
             explanation: q.explanation || '',
             clearedAt: new Date().toLocaleString()
           };
-          // Also mark answered right in this test's attempt answers while keeping test_code intact
           const att = ensureAttempt(sess.sourceCode);
+          att.initialWrong = att.initialWrong || {};
+          att.initialWrong[qNum] = true;
           att.answers[qNum] = l;
           saveState();
         }
@@ -2656,11 +2757,121 @@
     openModal(`
       <div class="modal-head">
         <h3>${title} (${items.length})</h3>
-        <button class="btn btn-sm" id="m-close">Close</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-sm btn-primary" id="rev-dl-pdf">Download Revision (PDF)</button>
+          <button class="btn btn-sm btn-gold" id="rev-dl-md">Download (.md)</button>
+          <button class="btn btn-sm" id="rev-dl-json">Download (.json)</button>
+          <button class="btn btn-sm" id="m-close">Close</button>
+        </div>
       </div>
       <div>${bodyHtml}</div>
     `);
     $('m-close').addEventListener('click', closeModal);
+    $('rev-dl-pdf')?.addEventListener('click', () => {
+      const letters = ['a', 'b', 'c', 'd'];
+      const cardsHtml = items.map((it, idx) => {
+        const optsHtml = (it.q.options || []).map((opt, oi) => {
+          const l = letters[oi];
+          const isAns = l === String(it.q.answer || '').toLowerCase();
+          return `<div class="opt${isAns ? ' ans' : ''}"><strong>${l})</strong> ${escapeHtml(opt)}${isAns ? ' ✓' : ''}</div>`;
+        }).join('');
+        return `
+          <div class="q-card">
+            <div class="q-head">
+              <span><strong>${idx + 1}. ${escapeHtml(it.test.label)} [${escapeHtml(it.test.code)}] · Q.${it.qNum}</strong></span>
+              <span class="tag">${escapeHtml(it.origin || it.confText || 'Revision')}</span>
+            </div>
+            <div class="q-stem">${escapeHtml(it.q.stem || '')}</div>
+            <div class="opts">${optsHtml}</div>
+            <div class="exp"><strong>Full Explanation:</strong> ${escapeHtml(it.q.explanation || 'No explanation provided.')}</div>
+          </div>
+        `;
+      }).join('');
+
+      const printDoc = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>${escapeHtml(title)} — Revision PDF</title>
+  <style>
+    @page { size: A4; margin: 14mm; }
+    body { font-family: Georgia, 'Times New Roman', serif; color: #111827; margin: 0; font-size: 12.5px; line-height: 1.45; }
+    .doc-head { border-bottom: 2px solid #0f172a; padding-bottom: 8px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: baseline; }
+    .doc-head h1 { font-size: 18px; margin: 0; }
+    .doc-meta { font-family: system-ui, sans-serif; font-size: 11px; color: #475569; }
+    .q-card { border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px 12px; margin-bottom: 11px; break-inside: avoid; page-break-inside: avoid; background: #fffdf7; }
+    .q-head { display: flex; justify-content: space-between; gap: 8px; font-family: system-ui, sans-serif; font-size: 11.5px; margin-bottom: 5px; }
+    .tag { background: #fef3c7; color: #92400e; padding: 2px 7px; border-radius: 999px; font-weight: 700; font-size: 10px; }
+    .q-stem { white-space: pre-line; margin-bottom: 6px; font-weight: 600; }
+    .opts { margin: 4px 0 6px 8px; }
+    .opt { margin: 2px 0; }
+    .opt.ans { color: #15803d; font-weight: 700; }
+    .exp { border-top: 1px dashed #cbd5e1; padding-top: 5px; font-family: system-ui, sans-serif; font-size: 11.5px; color: #1e293b; }
+  </style>
+</head>
+<body>
+  <div class="doc-head">
+    <h1>${escapeHtml(title)} (${items.length})</h1>
+    <div class="doc-meta">Pailot Maibam · SFG 2027 · ${escapeHtml(new Date().toLocaleString())}</div>
+  </div>
+  ${cardsHtml || '<p>No revision items available.</p>'}
+  <script>window.onload = () => { setTimeout(() => { window.print(); }, 180); };<\/script>
+</body>
+</html>`;
+
+      const win = window.open('', '_blank', 'width=900,height=700');
+      if (win) {
+        win.document.open();
+        win.document.write(printDoc);
+        win.document.close();
+      } else {
+        const blob = new Blob([printDoc], { type: 'text/html;charset=utf-8' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `SFG_Revision_${filterCode || filterSubject || 'All'}.html`;
+        a.click();
+      }
+    });
+
+        $('rev-dl-md')?.addEventListener('click', () => {
+      const lines = [
+        `# ${title} (${items.length} Questions)`,
+        `Generated: ${new Date().toLocaleString()}`,
+        ''
+      ];
+      items.forEach((it, idx) => {
+        lines.push(`## ${idx + 1}. ${it.test.label} [${it.test.code}] · Q.${it.qNum} (${it.origin || it.confText})`);
+        lines.push(it.q.stem || '');
+        const letters = ['a', 'b', 'c', 'd'];
+        (it.q.options || []).forEach((opt, oi) => lines.push(`- ${letters[oi]}) ${opt}`));
+        lines.push(`- **Correct Answer:** ${(it.q.answer || '').toUpperCase()}`);
+        lines.push(`- **Full Explanation:** ${it.q.explanation || 'No explanation provided.'}`);
+        lines.push('');
+      });
+      const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `SFG_Revision_${filterCode || filterSubject || 'All'}.md`;
+      a.click();
+    });
+    $('rev-dl-json')?.addEventListener('click', () => {
+      const exportData = items.map((it) => ({
+        test_code: it.test.code,
+        test_label: it.test.label,
+        subject: it.test.subject,
+        q_num: it.qNum,
+        origin: it.origin || it.confText,
+        stem: it.q.stem,
+        options: it.q.options,
+        answer: it.q.answer,
+        explanation: it.q.explanation || ''
+      }));
+      const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `SFG_Revision_${filterCode || filterSubject || 'All'}.json`;
+      a.click();
+    });
   }
 
   function openRevisionModal(filterSubject = null, filterCode = null) {
@@ -2673,11 +2884,23 @@
       const qs = state.questionsByCode[t.code] || [];
       if (!att) return;
       const revBucket = (state.revisionByCode && state.revisionByCode[t.code]) || {};
+      const origWrong = att.initialWrong || {};
       qs.forEach((q, idx) => {
         const n = idx + 1;
         const fromWrongRep = !!revBucket[n];
-        if (fromWrongRep || att.flags[n] || att.conf[n] === '50' || att.conf[n] === '0') {
-          items.push({ test: t, qNum: n, q, flagged: !!att.flags[n] || fromWrongRep, conf: att.conf[n] || (fromWrongRep ? 'Cleared' : '—') });
+        const correctKey = String(q.answer || '').toLowerCase();
+        const curAns = String(att.answers?.[n] || '').toLowerCase();
+        const correctedAfterMistake = !!(origWrong[n] && correctKey && curAns === correctKey);
+        if (fromWrongRep || correctedAfterMistake || att.flags[n] || att.conf[n] === '50' || att.conf[n] === '0') {
+          const confLabel = att.conf[n] ? `${att.conf[n]}%` : (fromWrongRep || correctedAfterMistake ? 'Cleared (Mistake → Right)' : '—');
+          items.push({
+            test: t,
+            qNum: n,
+            q,
+            flagged: !!att.flags[n] || fromWrongRep || correctedAfterMistake,
+            confText: confLabel,
+            origin: fromWrongRep ? 'Repractice Wrong → Right' : (correctedAfterMistake ? 'Mistake → Right' : (att.conf[n] ? `Conf: ${att.conf[n]}%` : 'Flagged'))
+          });
         }
       });
     });
@@ -2689,7 +2912,7 @@
               <strong>${escapeHtml(it.test.label)} [${it.test.code}] · Q.${it.qNum}</strong>
               <div>
                 ${it.flagged ? '<span class="pill pill-amber">⚑ Flagged</span>' : ''}
-                <span class="pill">Conf: ${it.conf}${it.conf !== '—' ? '%' : ''}</span>
+                <span class="pill">${escapeHtml(it.origin || it.confText || 'Revision')}</span>
               </div>
             </div>
             <div style="font-size:13px;white-space:pre-line;">${escapeHtml(it.q.stem)}</div>
