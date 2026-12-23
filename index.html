@@ -1256,10 +1256,24 @@
         .select('*')
         .eq('room_code', state.duelCode)
         .order('updated_at', { ascending: false });
-      if (Array.isArray(data)) {
-        liveDuelRows = {};
-        duelRemoteAnswersByUser = {};
-        data.forEach((row) => ingestDuelRow(row));
+      if (Array.isArray(data) && data.length > 0) {
+        const nextRows = {};
+        const nextAns = {};
+        data.forEach((row) => {
+          if (!row || !row.username) return;
+          nextRows[row.username] = row;
+          if (row.answers_json && typeof row.answers_json === 'object') {
+            nextAns[row.username] = row.answers_json;
+          }
+        });
+        // Preserve local actor row if not yet present in cloud response
+        const actor = getDuelActorName();
+        if (liveDuelRows[actor] && !nextRows[actor]) {
+          nextRows[actor] = liveDuelRows[actor];
+        }
+        liveDuelRows = nextRows;
+        duelRemoteAnswersByUser = nextAns;
+        _duelLastSyncedAt = new Date().toLocaleTimeString();
       }
     } catch (e) { console.warn('Supabase duel fetch error:', e); }
   }
@@ -1305,8 +1319,29 @@
     }
   }
 
+  function getScopedDuelRows() {
+    const code = normalizeDuelCode(state.duelCode || 'SFG-L1-LIVE-7862');
+    const roomTest = duelRoomMeta?.test_code || activeTest?.code || '';
+    const rows = Object.values(liveDuelRows || {}).filter((r) => {
+      const sameRoom = !r.room_code || normalizeDuelCode(r.room_code) === code;
+      const sameTest = !roomTest || !r.test_code || String(r.test_code) === String(roomTest);
+      return sameRoom && sameTest;
+    });
+    // Deduplicate by lowercase username, keeping most recently updated row
+    const byUser = {};
+    rows.forEach((r) => {
+      const key = String(r.username || '').toLowerCase();
+      if (!key) return;
+      const prev = byUser[key];
+      if (!prev || String(r.updated_at || '') >= String(prev.updated_at || '')) {
+        byUser[key] = r;
+      }
+    });
+    return Object.values(byUser);
+  }
+
   function buildDuelRowsHtml() {
-    const rows = Object.values(liveDuelRows);
+    const rows = getScopedDuelRows();
     if (!rows.length) {
       return state.duelHistory.map((r) => `<tr><td>${escapeHtml(r.user)}</td><td>${escapeHtml(r.test)}</td><td>${r.score}</td><td>${escapeHtml(r.note)}</td></tr>`).join('');
     }
@@ -1885,7 +1920,8 @@
     const conf100 = Object.values(att.conf).filter((c) => c === '100').length;
     const conf75 = Object.values(att.conf).filter((c) => c === '75').length;
     $('omr-attempted-pill').textContent = `${attempted} / ${total}`;
-    pushLiveDuelProgress(activeTest.code, attempted, total, conf100, conf75, att.score || 0, !!att.submitted);
+    const duelTestCode = (duelRoomMeta && duelRoomMeta.room_code === normalizeDuelCode(state.duelCode) && duelRoomMeta.test_code) ? duelRoomMeta.test_code : activeTest.code;
+    pushLiveDuelProgress(duelTestCode, attempted, total, conf100, conf75, att.score || 0, !!att.submitted, att.answers);
 
     if (total === 0) {
       $('omr-grid').innerHTML = `<div style="font-size:12px;color:var(--muted);padding:10px 0;">OMR bubbles appear automatically once questions are uploaded.</div>`;
@@ -2634,15 +2670,19 @@
   }
 
   function buildDuelDeltaHtml() {
-    const rows = Object.values(liveDuelRows);
-    const p = rows.find((r) => (r.username || '').toLowerCase().includes('pailot')) || { attempted: 0, total: 50, score: 0 };
-    const f = rows.find((r) => (r.username || '').toLowerCase() === 'friendofmine') || { attempted: 0, total: 50, score: 0 };
+    const rows = getScopedDuelRows();
+    const meName = getDuelActorName().toLowerCase();
+    const p = rows.find((r) => String(r.username || '').toLowerCase() === meName)
+      || rows.find((r) => String(r.username || '').toLowerCase().includes('pailot'))
+      || { attempted: 0, total: 50, score: 0 };
+    const f = rows.find((r) => String(r.username || '').toLowerCase() !== meName)
+      || { attempted: 0, total: 50, score: 0 };
     const delta = (p.attempted || 0) - (f.attempted || 0);
     const hist = state.historyLog || [];
     const wins = hist.filter((h) => h.score > 0).length;
     return `
       <div class="cal-grid" style="grid-template-columns:repeat(3,1fr);margin:0;">
-        <div class="cal-box"><span>Attempt Delta (PM vs Friend)</span><strong>${delta >= 0 ? '+' + delta : delta}</strong></div>
+        <div class="cal-box"><span>Attempt Delta (You vs Rival)</span><strong>${delta >= 0 ? '+' + delta : delta}</strong></div>
         <div class="cal-box"><span>Score Gap</span><strong>${((p.score || 0) - (f.score || 0)).toFixed(2)}</strong></div>
         <div class="cal-box"><span>Logged Submissions</span><strong>${hist.length} (${wins} +ve)</strong></div>
       </div>
