@@ -2248,10 +2248,7 @@
     openModal(`
       <div class="modal-head">
         <h3>Result Analysis — ${activeTest.label}</h3>
-        <div style="display:flex;align-items:center;gap:6px;">
-          <span class="pill pill-amber" id="wr-timer-pill">⏱ ${String(Math.floor((sess.secondsLeft || 0) / 60)).padStart(2, '0')}:${String((sess.secondsLeft || 0) % 60).padStart(2, '0')}</span>
-          <button class="btn btn-sm" id="m-close">Close</button>
-        </div>
+        <button class="btn btn-sm" id="m-close">Close</button>
       </div>
       <div style="margin-bottom:10px;">${buildCalibrationHtml(activeTest.code, questions, att)}</div>
       <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px;">
