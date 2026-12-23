@@ -906,6 +906,50 @@
     _cloudSaveTimer = setTimeout(() => { pushPortalStateToCloud(); }, 500);
   }
 
+  async function pullUserAttemptsFromCloud() {
+    if (!sb || !session.username || session.role === 'guest') return false;
+    try {
+      const prefix = `user_${session.username.toLowerCase()}_`;
+      const { data, error } = await sb
+        .from('sfg_portal_state')
+        .select('id, data')
+        .like('id', `${prefix}%`);
+      if (error || !Array.isArray(data) || !data.length) return false;
+
+      let restored = false;
+      state.attemptsByCode = state.attemptsByCode || {};
+      state.historyLog = Array.isArray(state.historyLog) ? state.historyLog : [];
+
+      data.forEach((row) => {
+        const payload = row?.data;
+        if (!payload || !payload.testCode) return;
+        const code = String(payload.testCode);
+        if (payload.attempt && typeof payload.attempt === 'object') {
+          state.attemptsByCode[code] = payload.attempt;
+          restored = true;
+        }
+        if (payload.latestHistory && typeof payload.latestHistory === 'object') {
+          const h = payload.latestHistory;
+          const exists = state.historyLog.some(
+            (x) => x.code === h.code && x.date === h.date && x.score === h.score
+          );
+          if (!exists) {
+            state.historyLog.push(h);
+            restored = true;
+          }
+        }
+      });
+
+      if (restored) {
+        try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+      }
+      return restored;
+    } catch (e) {
+      console.warn('Supabase user attempts pull error:', e);
+      return false;
+    }
+  }
+
   async function pullPortalStateFromCloud(forceRender = false) {
     if (!sb) return false;
     try {
@@ -943,6 +987,7 @@
         state.photos = Object.assign({}, remote.photos, state.photos || {});
       }
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+      await pullUserAttemptsFromCloud();
       _cloudPulling = false;
       applyPhotos();
       renderTicker();
