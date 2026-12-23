@@ -650,7 +650,7 @@
     </div>
   </main>
 
-  <footer class="sfg-build-stamp">PAILOT TECH PORTAL · SFG 2027 v6.2 · Auto-Timeout Ready</footer>
+  <footer class="sfg-build-stamp">PAILOT TECH PORTAL · SFG 2027 v6.4 · Persistent Test Rank Archive</footer>
 </section>
 <div class="sfg-toast-wrap" id="sfg-toast-wrap"></div>
 
@@ -1388,6 +1388,93 @@
         })
         .subscribe();
     }
+  }
+
+  function recordDuelRankSnapshot(testCode, score, right, wrong, blank, total) {
+    state.duelRankHistory = Array.isArray(state.duelRankHistory) ? state.duelRankHistory : [];
+    const code = normalizeDuelCode(state.duelCode || 'SFG-L1-LIVE-7862') || 'SFG-L1-LIVE-7862';
+    const actor = getDuelActorName();
+    const scopedRows = getScopedDuelRows();
+    const sorted = [...scopedRows].sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
+    const idx = sorted.findIndex((r) => String(r.username || '').toLowerCase() === actor.toLowerCase());
+    const rank = idx >= 0 ? idx + 1 : 1;
+    const opp = getOpponentDuelRow();
+    const tMeta = SCHEDULE.find((t) => t.code === testCode);
+    const entry = {
+      id: `${code}_${testCode}_${actor}_${Date.now()}`,
+      room_code: code,
+      test_code: String(testCode),
+      test_label: tMeta?.label || `Test ${testCode}`,
+      subject: tMeta?.subject || 'Polity',
+      username: actor,
+      rank,
+      participants: Math.max(sorted.length, 1),
+      score: Number(score),
+      rival: opp?.username || '—',
+      rival_score: opp ? Number(opp.score ?? 0) : null,
+      right, wrong, blank, total,
+      recorded_at: new Date().toLocaleString()
+    };
+    state.duelRankHistory.unshift(entry);
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+    if (sb && session.username && session.role !== 'guest') {
+      sb.from('sfg_portal_state').upsert({
+        id: `duel_rank_${code}_${testCode}_${actor.toLowerCase()}`,
+        data: entry,
+        updated_at: new Date().toISOString()
+      }).catch((e) => console.warn('Duel rank archive push failed:', e));
+    }
+  }
+
+  async function pullDuelRankHistoryFromCloud() {
+    if (!sb) return;
+    try {
+      const code = normalizeDuelCode(state.duelCode || 'SFG-L1-LIVE-7862') || 'SFG-L1-LIVE-7862';
+      const { data, error } = await sb
+        .from('sfg_portal_state')
+        .select('id, data')
+        .like('id', `duel_rank_${code}_%`);
+      if (error || !Array.isArray(data) || !data.length) return;
+      state.duelRankHistory = Array.isArray(state.duelRankHistory) ? state.duelRankHistory : [];
+      const seen = new Set(state.duelRankHistory.map((x) => x.id));
+      data.forEach((row) => {
+        const d = row?.data;
+        if (d && d.id && !seen.has(d.id)) {
+          state.duelRankHistory.push(d);
+          seen.add(d.id);
+        }
+      });
+      state.duelRankHistory.sort((a, b) => String(b.recorded_at || '').localeCompare(String(a.recorded_at || '')));
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+    } catch (e) {
+      console.warn('Duel rank history pull failed:', e);
+    }
+  }
+
+  function buildDuelArchiveTableHtml(filterTestCode = '') {
+    const code = normalizeDuelCode(state.duelCode || 'SFG-L1-LIVE-7862') || 'SFG-L1-LIVE-7862';
+    const list = (state.duelRankHistory || []).filter((r) => {
+      const sameRoom = !r.room_code || normalizeDuelCode(r.room_code) === code;
+      const sameTest = !filterTestCode || String(r.test_code) === String(filterTestCode);
+      return sameRoom && sameTest;
+    });
+    if (!list.length) {
+      return `<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:12px;">No archived test rank snapshots yet. Submit a test in Dual Live to record it permanently.</td></tr>`;
+    }
+    return list.map((r) => {
+      const gap = (r.rival_score !== null && r.rival_score !== undefined)
+        ? ((Number(r.score) - Number(r.rival_score)) >= 0 ? '+' : '') + (Number(r.score) - Number(r.rival_score)).toFixed(2)
+        : '—';
+      return `<tr>
+        <td><strong>#${r.rank}</strong> / ${r.participants}</td>
+        <td>${escapeHtml(r.username)}</td>
+        <td><strong>${escapeHtml(r.test_label)}</strong> <span class="pill">[${escapeHtml(r.test_code)}]</span></td>
+        <td><strong>${r.score}</strong></td>
+        <td>${escapeHtml(r.rival || '—')} (${r.rival_score ?? '—'})</td>
+        <td>${gap}</td>
+        <td>${escapeHtml(r.recorded_at)}</td>
+      </tr>`;
+    }).join('');
   }
 
   function getScopedDuelRows() {
@@ -2155,6 +2242,7 @@
     clearInterval(examTimer);
     const sConf100 = Object.values(att.conf).filter((c) => c === '100').length;
     const sConf75 = Object.values(att.conf).filter((c) => c === '75').length;
+    recordDuelRankSnapshot(activeTest.code, score, right, wrong, blank, questions.length);
     pushLiveDuelProgress(activeTest.code, right + wrong, questions.length, sConf100, sConf75, score, true);
 
     openModal(`
@@ -2248,6 +2336,15 @@
         </div>
       </div>
     `);
+    pullDuelRankHistoryFromCloud().then(() => {
+      const tb = document.getElementById('duel-archive-tbody');
+      const sel = document.getElementById('duel-archive-filter');
+      if (tb) tb.innerHTML = buildDuelArchiveTableHtml(sel?.value || '');
+    });
+    document.getElementById('duel-archive-filter')?.addEventListener('change', (e) => {
+      const tb = document.getElementById('duel-archive-tbody');
+      if (tb) tb.innerHTML = buildDuelArchiveTableHtml(e.target.value || '');
+    });
     $('m-close').addEventListener('click', closeModal);
     $('adm-l2').addEventListener('change', (e) => {
       state.level2Unlocked = e.target.checked;
@@ -2323,6 +2420,21 @@
             ${buildDuelRowsHtml()}
           </tbody>
         </table>
+      </div>
+      <div style="margin-top:16px;padding-top:12px;border-top:1px solid var(--border);">
+        <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:8px;">
+          <h4 style="margin:0;font-size:13px;">Recorded Test Rank &amp; Analytics History (All Tests)</h4>
+          <select id="duel-archive-filter" style="padding:5px 8px;border-radius:6px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:12px;">
+            <option value="">All Tests</option>
+            ${SCHEDULE.map((t) => `<option value="${t.code}">${t.label} [${t.code}]</option>`).join('')}
+          </select>
+        </div>
+        <div style="overflow-x:auto;">
+          <table class="tbl">
+            <thead><tr><th>Rank</th><th>Participant</th><th>Test</th><th>Score</th><th>Rival</th><th>Gap</th><th>Recorded</th></tr></thead>
+            <tbody id="duel-archive-tbody">${buildDuelArchiveTableHtml('')}</tbody>
+          </table>
+        </div>
       </div>
     `);
     $('m-close').addEventListener('click', closeModal);
@@ -2684,18 +2796,26 @@
     const title = filterCode ? `Test History — [${filterCode}]` : (filterSubject ? `${filterSubject} — Test History` : 'All Test History');
     const rowsHtml = log.length
       ? [...log].sort((a, b) => Number(b.score || 0) - Number(a.score || 0)).map((r, idx) => `
-          <tr>
+          ${(() => {
+            const snap = (state.duelRankHistory || []).find((d) => String(d.test_code) === String(r.code));
+            const rivalCell = snap && snap.rival_score !== null && snap.rival_score !== undefined
+              ? `#${snap.rank} · ${escapeHtml(snap.rival)} (${snap.rival_score})`
+              : '—';
+            return `<tr>
             <td><strong>#${idx + 1}</strong></td>
             <td><strong>${escapeHtml(r.label)}</strong> <span class="pill">[${escapeHtml(r.code)}]</span></td>
             <td>${escapeHtml(r.date)}</td>
             <td><strong>${r.score}</strong></td>
-            <td style="color:#15803d;">${r.right}</td>
+            <td style="color:var(--muted);">${rivalCell}</td>
+            <td style="color:#15803d;">${r.right}</td>`;
+          })()}
             <td style="color:#b91c1c;">${r.wrong}</td>
             <td>${r.blank}</td>
             <td style="display:flex;gap:4px;flex-wrap:wrap;"><button class="btn btn-sm btn-gold" data-h-wrong="${r.code}">Repractice Wrong</button><button class="btn btn-sm" data-h-rep="${r.code}">Repractice All</button></td>
-          </tr>
+          </tr>`;
+          })()`
         `).join('')
-      : `<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:18px;">No submitted attempts yet for this filter.</td></tr>`;
+      : `<tr><td colspan="9" style="color:var(--muted);text-align:center;padding:18px;">No submitted attempts yet for this filter.</td></tr>`;
 
     openModal(`
       <div class="modal-head">
@@ -2704,7 +2824,7 @@
       </div>
       <div style="overflow-x:auto;">
         <table class="tbl">
-          <thead><tr><th>Rank</th><th>Test</th><th>Date</th><th>Score</th><th>Right</th><th>Wrong</th><th>Blank</th><th>Action</th></tr></thead>
+          <thead><tr><th>Rank</th><th>Test</th><th>Date</th><th>Score</th><th>Rival / Gap</th><th>Right</th><th>Wrong</th><th>Blank</th><th>Action</th></tr></thead>
           <tbody>${rowsHtml}</tbody>
         </table>
       </div>
@@ -2924,11 +3044,105 @@
     openModal(`
       <div class="modal-head">
         <h3>${title} (${items.length})</h3>
-        <button class="btn btn-sm" id="m-close">Close</button>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;">
+          <button class="btn btn-sm btn-primary" id="rev-q-dl-pdf">Download PDF</button>
+          <button class="btn btn-sm btn-gold" id="rev-q-dl-md">Download (.md)</button>
+          <button class="btn btn-sm" id="rev-q-dl-json">Download (.json)</button>
+          <button class="btn btn-sm" id="m-close">Close</button>
+        </div>
       </div>
       <div>${bodyHtml}</div>
     `);
     $('m-close').addEventListener('click', closeModal);
+    $('rev-q-dl-pdf')?.addEventListener('click', () => {
+      const letters = ['a', 'b', 'c', 'd'];
+      const cardsHtml = items.map((it, idx) => {
+        const optsHtml = (it.q.options || []).map((opt, oi) => {
+          const l = letters[oi];
+          const isAns = l === String(it.q.answer || '').toLowerCase();
+          return `<div class="opt${isAns ? ' ans' : ''}"><strong>${l})</strong> ${escapeHtml(opt)}${isAns ? ' ✓' : ''}</div>`;
+        }).join('');
+        return `
+          <div class="q-card">
+            <div class="q-head">
+              <span><strong>${idx + 1}. ${escapeHtml(it.test.label)} [${escapeHtml(it.test.code)}] · Q.${it.qNum}</strong></span>
+              <span class="tag">${escapeHtml(it.origin || it.confText || 'Revision')}</span>
+            </div>
+            <div class="q-stem">${escapeHtml(it.q.stem || '')}</div>
+            <div class="opts">${optsHtml}</div>
+            <div class="exp"><strong>Full Explanation:</strong> ${escapeHtml(it.q.explanation || 'No explanation provided.')}</div>
+          </div>
+        `;
+      }).join('');
+      const printDoc = `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>${escapeHtml(title)} — Revision PDF</title>
+  <style>
+    @page { size: A4; margin: 14mm; }
+    body { font-family: Georgia, 'Times New Roman', serif; color: #111827; margin: 0; font-size: 12.5px; line-height: 1.45; }
+    .doc-head { border-bottom: 2px solid #0f172a; padding-bottom: 8px; margin-bottom: 14px; display: flex; justify-content: space-between; align-items: baseline; }
+    .doc-head h1 { font-size: 18px; margin: 0; }
+    .doc-meta { font-family: system-ui, sans-serif; font-size: 11px; color: #475569; }
+    .q-card { border: 1px solid #cbd5e1; border-radius: 8px; padding: 10px 12px; margin-bottom: 11px; break-inside: avoid; page-break-inside: avoid; background: #fffdf7; }
+    .q-head { display: flex; justify-content: space-between; gap: 8px; font-family: system-ui, sans-serif; font-size: 11.5px; margin-bottom: 5px; }
+    .tag { background: #fef3c7; color: #92400e; padding: 2px 7px; border-radius: 999px; font-weight: 700; font-size: 10px; }
+    .q-stem { white-space: pre-line; margin-bottom: 6px; font-weight: 600; }
+    .opts { margin: 4px 0 6px 8px; }
+    .opt { margin: 2px 0; }
+    .opt.ans { color: #15803d; font-weight: 700; }
+    .exp { border-top: 1px dashed #cbd5e1; padding-top: 5px; font-family: system-ui, sans-serif; font-size: 11.5px; color: #1e293b; }
+  </style>
+</head>
+<body>
+  <div class="doc-head">
+    <h1>${escapeHtml(title)} (${items.length})</h1>
+    <div class="doc-meta">Pailot Maibam · SFG 2027 · ${escapeHtml(new Date().toLocaleString())}</div>
+  </div>
+  ${cardsHtml || '<p>No revision items available.</p>'}
+  <script>window.onload = () => { setTimeout(() => { window.print(); }, 180); };<\/script>
+</body>
+</html>`;
+      const win = window.open('', '_blank', 'width=900,height=700');
+      if (win) { win.document.open(); win.document.write(printDoc); win.document.close(); }
+      else {
+        const blob = new Blob([printDoc], { type: 'text/html;charset=utf-8' });
+        const a = document.createElement('a');
+        a.href = URL.createObjectURL(blob);
+        a.download = `SFG_Revision_${filterCode || filterSubject || 'All'}.html`;
+        a.click();
+      }
+    });
+    $('rev-q-dl-md')?.addEventListener('click', () => {
+      const letters = ['a', 'b', 'c', 'd'];
+      const lines = [`# ${title} (${items.length} Questions)`, `Generated: ${new Date().toLocaleString()}`, ''];
+      items.forEach((it, idx) => {
+        lines.push(`## ${idx + 1}. ${it.test.label} [${it.test.code}] · Q.${it.qNum} (${it.origin || it.confText})`);
+        lines.push(it.q.stem || '');
+        (it.q.options || []).forEach((opt, oi) => lines.push(`- ${letters[oi]}) ${opt}`));
+        lines.push(`- **Correct Answer:** ${(it.q.answer || '').toUpperCase()}`);
+        lines.push(`- **Full Explanation:** ${it.q.explanation || 'No explanation provided.'}`);
+        lines.push('');
+      });
+      const blob = new Blob([lines.join('\n')], { type: 'text/markdown;charset=utf-8' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `SFG_Revision_${filterCode || filterSubject || 'All'}.md`;
+      a.click();
+    });
+    $('rev-q-dl-json')?.addEventListener('click', () => {
+      const exportData = items.map((it) => ({
+        test_code: it.test.code, test_label: it.test.label, subject: it.test.subject,
+        q_num: it.qNum, origin: it.origin || it.confText, stem: it.q.stem,
+        options: it.q.options, answer: it.q.answer, explanation: it.q.explanation || ''
+      }));
+      const blob = new Blob([JSON.stringify(exportData, null, 2)], { type: 'application/json' });
+      const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob);
+      a.download = `SFG_Revision_${filterCode || filterSubject || 'All'}.json`;
+      a.click();
+    });
   }
 
   $('btn-open-history').addEventListener('click', () => openHistoryModal());
