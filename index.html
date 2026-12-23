@@ -650,7 +650,7 @@
     </div>
   </main>
 
-  <footer class="sfg-build-stamp">PAILOT TECH PORTAL · SFG 2027 v6.4 · Persistent Test Rank Archive</footer>
+  <footer class="sfg-build-stamp">PAILOT TECH PORTAL · SFG 2027 v6.6 · Syntax Fixed + Persistent Rank Archive</footer>
 </section>
 <div class="sfg-toast-wrap" id="sfg-toast-wrap"></div>
 
@@ -2792,26 +2792,23 @@
     });
     const title = filterCode ? `Test History — [${filterCode}]` : (filterSubject ? `${filterSubject} — Test History` : 'All Test History');
     const rowsHtml = log.length
-      ? [...log].sort((a, b) => Number(b.score || 0) - Number(a.score || 0)).map((r, idx) => `
-          ${(() => {
-            const snap = (state.duelRankHistory || []).find((d) => String(d.test_code) === String(r.code));
-            const rivalCell = snap && snap.rival_score !== null && snap.rival_score !== undefined
-              ? `#${snap.rank} · ${escapeHtml(snap.rival)} (${snap.rival_score})`
-              : '—';
-            return `<tr>
+      ? [...log].sort((a, b) => Number(b.score || 0) - Number(a.score || 0)).map((r, idx) => {
+          const snap = (state.duelRankHistory || []).find((d) => String(d.test_code) === String(r.code));
+          const rivalCell = snap && snap.rival_score !== null && snap.rival_score !== undefined
+            ? `#${snap.rank} · ${escapeHtml(snap.rival)} (${snap.rival_score})`
+            : '—';
+          return `<tr>
             <td><strong>#${idx + 1}</strong></td>
             <td><strong>${escapeHtml(r.label)}</strong> <span class="pill">[${escapeHtml(r.code)}]</span></td>
             <td>${escapeHtml(r.date)}</td>
             <td><strong>${r.score}</strong></td>
             <td style="color:var(--muted);">${rivalCell}</td>
-            <td style="color:#15803d;">${r.right}</td>`;
-          })()}
+            <td style="color:#15803d;">${r.right}</td>
             <td style="color:#b91c1c;">${r.wrong}</td>
             <td>${r.blank}</td>
             <td style="display:flex;gap:4px;flex-wrap:wrap;"><button class="btn btn-sm btn-gold" data-h-wrong="${r.code}">Repractice Wrong</button><button class="btn btn-sm" data-h-rep="${r.code}">Repractice All</button></td>
           </tr>`;
-          })()`
-        `).join('')
+        }).join('')
       : `<tr><td colspan="9" style="color:var(--muted);text-align:center;padding:18px;">No submitted attempts yet for this filter.</td></tr>`;
 
     openModal(`
