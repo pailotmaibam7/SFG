@@ -925,8 +925,11 @@
         if (!payload || !payload.testCode) return;
         const code = String(payload.testCode);
         if (payload.attempt && typeof payload.attempt === 'object') {
-          state.attemptsByCode[code] = payload.attempt;
-          restored = true;
+          const prev = state.attemptsByCode[code];
+          if (!prev || payload.attempt.submitted || Object.keys(payload.attempt.answers || {}).length >= Object.keys(prev.answers || {}).length) {
+            state.attemptsByCode[code] = payload.attempt;
+            restored = true;
+          }
         }
         if (payload.latestHistory && typeof payload.latestHistory === 'object') {
           const h = payload.latestHistory;
@@ -1322,10 +1325,12 @@
   function getScopedDuelRows() {
     const code = normalizeDuelCode(state.duelCode || 'SFG-L1-LIVE-7862');
     const roomTest = duelRoomMeta?.test_code || activeTest?.code || '';
+    const meKey = String(getDuelActorName() || '').toLowerCase();
     const rows = Object.values(liveDuelRows || {}).filter((r) => {
       const sameRoom = !r.room_code || normalizeDuelCode(r.room_code) === code;
+      const isMe = String(r.username || '').toLowerCase() === meKey;
       const sameTest = !roomTest || !r.test_code || String(r.test_code) === String(roomTest);
-      return sameRoom && sameTest;
+      return sameRoom && (sameTest || isMe);
     });
     // Deduplicate by lowercase username, keeping most recently updated row
     const byUser = {};
@@ -1337,7 +1342,41 @@
         byUser[key] = r;
       }
     });
-    return Object.values(byUser);
+    // Ensure current signed-in user always appears with their own best/local score if available
+    if (session.username && session.role !== 'guest') {
+      const actor = getDuelActorName();
+      const myTest = roomTest || activeTest?.code || '421101';
+      const att = state.attemptsByCode?.[myTest];
+      const ansMap = att?.answers || {};
+      const stats = computeDuelScoreFromMap(myTest, ansMap);
+      const c100 = Object.values(att?.conf || {}).filter((c) => c === '100').length;
+      const c75 = Object.values(att?.conf || {}).filter((c) => c === '75').length;
+      const existingMe = byUser[meKey];
+      const bestScore = Math.max(
+        Number(existingMe?.score ?? 0),
+        Number(att?.submitted ? att.score : stats.score)
+      );
+      byUser[meKey] = Object.assign(
+        {
+          room_code: code,
+          username: actor,
+          test_code: myTest,
+          attempted: stats.attempted,
+          total: getDuelQuestionCount(myTest),
+          conf_100: c100,
+          conf_75: c75,
+          score: bestScore,
+          submitted: !!att?.submitted,
+          updated_at: new Date().toISOString()
+        },
+        existingMe || {},
+        {
+          score: existingMe?.submitted ? existingMe.score : bestScore,
+          test_code: existingMe?.test_code || myTest
+        }
+      );
+    }
+    return Object.values(byUser).sort((a, b) => Number(b.score || 0) - Number(a.score || 0));
   }
 
   function buildDuelRowsHtml() {
@@ -1345,9 +1384,10 @@
     if (!rows.length) {
       return state.duelHistory.map((r) => `<tr><td>${escapeHtml(r.user)}</td><td>${escapeHtml(r.test)}</td><td>${r.score}</td><td>${escapeHtml(r.note)}</td></tr>`).join('');
     }
-    return rows.map((r) => {
+    return rows.map((r, idx) => {
+      const rank = idx + 1;
       const status = r.submitted ? `Submitted (${r.score})` : `${r.attempted}/${r.total} attempted (100%:${r.conf_100}, 75%:${r.conf_75})`;
-      return `<tr><td>${escapeHtml(r.username)}</td><td>${escapeHtml(r.test_code)}</td><td>${r.score}</td><td>${status}</td></tr>`;
+      return `<tr><td><strong>#${rank}</strong></td><td>${escapeHtml(r.username)}</td><td>${escapeHtml(r.test_code)}</td><td>${r.score}</td><td>${status}</td></tr>`;
     }).join('');
   }
 
@@ -2197,7 +2237,7 @@
       <div style="margin-top:14px;">
         <h4 style="margin:0 0 8px;font-size:13px;">Live Dual Leaderboard &amp; Question Progress</h4>
         <table class="tbl">
-          <thead><tr><th>Participant</th><th>Test</th><th>Score</th><th>Live Status</th></tr></thead>
+          <thead><tr><th>Rank</th><th>Participant</th><th>Test</th><th>Score</th><th>Live Status</th></tr></thead>
           <tbody id="duel-live-tbody">
             ${buildDuelRowsHtml()}
           </tbody>
@@ -2403,8 +2443,9 @@
     });
     const title = filterCode ? `Test History — [${filterCode}]` : (filterSubject ? `${filterSubject} — Test History` : 'All Test History');
     const rowsHtml = log.length
-      ? log.map((r) => `
+      ? [...log].sort((a, b) => Number(b.score || 0) - Number(a.score || 0)).map((r, idx) => `
           <tr>
+            <td><strong>#${idx + 1}</strong></td>
             <td><strong>${escapeHtml(r.label)}</strong> <span class="pill">[${escapeHtml(r.code)}]</span></td>
             <td>${escapeHtml(r.date)}</td>
             <td><strong>${r.score}</strong></td>
@@ -2414,7 +2455,7 @@
             <td><button class="btn btn-sm" data-h-rep="${r.code}">Repractice</button></td>
           </tr>
         `).join('')
-      : `<tr><td colspan="7" style="color:var(--muted);text-align:center;padding:18px;">No submitted attempts yet for this filter.</td></tr>`;
+      : `<tr><td colspan="8" style="color:var(--muted);text-align:center;padding:18px;">No submitted attempts yet for this filter.</td></tr>`;
 
     openModal(`
       <div class="modal-head">
@@ -2423,7 +2464,7 @@
       </div>
       <div style="overflow-x:auto;">
         <table class="tbl">
-          <thead><tr><th>Test</th><th>Date</th><th>Score</th><th>Right</th><th>Wrong</th><th>Blank</th><th>Action</th></tr></thead>
+          <thead><tr><th>Rank</th><th>Test</th><th>Date</th><th>Score</th><th>Right</th><th>Wrong</th><th>Blank</th><th>Action</th></tr></thead>
           <tbody>${rowsHtml}</tbody>
         </table>
       </div>
