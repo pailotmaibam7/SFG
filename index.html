@@ -650,7 +650,7 @@
     </div>
   </main>
 
-  <footer class="sfg-build-stamp">PAILOT TECH PORTAL · SFG 2027 v6.6 · Syntax Fixed + Persistent Rank Archive</footer>
+  <footer class="sfg-build-stamp">PAILOT TECH PORTAL · SFG 2027 v6.7 · Mistake Book Excludes Moved Revision Qs</footer>
 </section>
 <div class="sfg-toast-wrap" id="sfg-toast-wrap"></div>
 
@@ -2841,8 +2841,10 @@
       const att = state.attemptsByCode[t.code];
       const qs = state.questionsByCode[t.code] || [];
       if (!att) return;
+      const revBucket = (state.revisionByCode && state.revisionByCode[t.code]) || {};
       qs.forEach((q, idx) => {
         const n = idx + 1;
+        if (revBucket[n]) return; // Already moved to Revision Queue via Repractice Wrong -> Right
         const u = (att.answers[n] || '').toLowerCase();
         const k = (q.answer || '').toLowerCase();
         if (u && k && u !== k) {
