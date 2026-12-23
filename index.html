@@ -963,12 +963,223 @@
     }
   }
 
-    async function pushLiveDuelProgress(testCode, attempted, total, conf100, conf75, score = 0, submitted = false) {
+  
+  /* ---------- REAL SERVER-CLOUD DUAL LIVE CHALLENGE (sfg_duel_rooms + sfg_duel_live) ---------- */
+  const DUEL_ROOMS_TABLE = 'sfg_duel_rooms';
+  const DUEL_LIVE_TABLE = 'sfg_duel_live';
+  let duelRoomMeta = null;
+  let duelRoomChannel = null;
+  let duelPollTimer = null;
+  let duelRemoteAnswersByUser = {};
+  let _duelLastSyncedAt = '';
+
+  function normalizeDuelCode(raw) {
+    return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+  }
+
+  function getDuelActorName() {
+    if (session.role === 'admin') return 'Pailot Maibam';
+    if (session.username) return session.username;
+    return 'Guest';
+  }
+
+  function getDuelRoleTag() {
+    return session.role === 'admin' ? 'admin' : 'user';
+  }
+
+  function getDuelAnswersMap(att) {
+    if (!att) return {};
+    if (!att.answers || typeof att.answers !== 'object') att.answers = {};
+    if (!att.conf || typeof att.conf !== 'object') att.conf = {};
+    return att.answers;
+  }
+
+  function getDuelQuestionCount(testCode) {
+    const qs = state.questionsByCode?.[testCode] || [];
+    return qs.length || 50;
+  }
+
+  function computeDuelScoreFromMap(testCode, ansMap) {
+    const qs = state.questionsByCode?.[testCode] || [];
+    let right = 0, wrong = 0, attempted = 0;
+    qs.forEach((q, idx) => {
+      const n = idx + 1;
+      const u = String(ansMap?.[n] ?? ansMap?.[String(n)] ?? '').toLowerCase();
+      const k = String(q?.answer || '').toLowerCase();
+      if (!u) return;
+      attempted++;
+      if (k && u === k) right++;
+      else if (k) wrong++;
+    });
+    const score = +(right * 2 - wrong * 0.66).toFixed(2);
+    return { score, right, wrong, attempted };
+  }
+
+  async function ensureDuelRoomCloud(testCode, forceCode = '') {
+    const code = normalizeDuelCode(forceCode || state.duelCode || 'SFG-L1-LIVE-7862') || 'SFG-L1-LIVE-7862';
+    state.duelCode = code;
+    const qs = state.questionsByCode?.[testCode] || [];
+    const payload = {
+      room_code: code,
+      test_code: testCode,
+      test_label: (SCHEDULE.find((t) => t.code === testCode)?.label) || `Test ${testCode}`,
+      host_user: getDuelActorName(),
+      host_role: getDuelRoleTag(),
+      question_count: qs.length || 50,
+      status: 'active',
+      updated_at: new Date().toISOString()
+    };
+    if (!duelRoomMeta || duelRoomMeta.room_code !== code) {
+      duelRoomMeta = Object.assign({ created_at: new Date().toISOString() }, payload);
+    } else {
+      duelRoomMeta = Object.assign({}, duelRoomMeta, payload);
+    }
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+    if (!sb) return duelRoomMeta;
+    try {
+      const { data: existing } = await sb
+        .from(DUEL_ROOMS_TABLE)
+        .select('*')
+        .eq('room_code', code)
+        .maybeSingle();
+      if (existing) {
+        duelRoomMeta = Object.assign({}, existing, {
+          test_code: existing.test_code || testCode,
+          question_count: existing.question_count || payload.question_count
+        });
+        if (duelRoomMeta.test_code && state.questionsByCode?.[duelRoomMeta.test_code]?.length) {
+          // Keep shared question bank synced
+        }
+      } else {
+        const { data: created, error } = await sb
+          .from(DUEL_ROOMS_TABLE)
+          .upsert(payload, { onConflict: 'room_code' })
+          .select('*')
+          .maybeSingle();
+        if (!error && created) duelRoomMeta = created;
+      }
+    } catch (e) {
+      console.warn('Duel room cloud ensure error:', e);
+    }
+    return duelRoomMeta;
+  }
+
+  async function joinDuelRoomCloud(rawCode) {
+    const code = normalizeDuelCode(rawCode);
+    if (!code) return null;
+    if (duelChannel && sb) {
+      try { sb.removeChannel(duelChannel); } catch {}
+      duelChannel = null;
+    }
+    if (duelRoomChannel && sb) {
+      try { sb.removeChannel(duelRoomChannel); } catch {}
+      duelRoomChannel = null;
+    }
+    state.duelCode = code;
+    liveDuelRows = {};
+    duelRemoteAnswersByUser = {};
+    let room = null;
+    if (sb) {
+      try {
+        const { data } = await sb
+          .from(DUEL_ROOMS_TABLE)
+          .select('*')
+          .eq('room_code', code)
+          .maybeSingle();
+        if (data) room = data;
+      } catch (e) { console.warn('Duel room lookup error:', e); }
+    }
+    if (room) {
+      duelRoomMeta = room;
+      const targetCode = room.test_code || activeTest?.code || '421101';
+      await pullPortalStateFromCloud(false);
+      await fetchLiveDuelSnapshot();
+      subscribeDuelRealtime();
+      startDuelPolling();
+      if (activeTest?.code !== targetCode && SCHEDULE.some((t) => t.code === targetCode)) {
+        openTest(targetCode);
+      } else if (activeTest) {
+        renderTestWorkspace();
+      }
+      const att = ensureAttempt(targetCode);
+      const ansMap = getDuelAnswersMap(att);
+      const stats = computeDuelScoreFromMap(targetCode, ansMap);
+      const c100 = Object.values(att.conf || {}).filter((c) => c === '100').length;
+      const c75 = Object.values(att.conf || {}).filter((c) => c === '75').length;
+      await pushLiveDuelProgress(targetCode, stats.attempted, getDuelQuestionCount(targetCode), c100, c75, stats.score, !!att.submitted, ansMap);
+      saveState();
+      return room;
+    }
+    const fallbackCode = activeTest?.code || '421101';
+    room = await ensureDuelRoomCloud(fallbackCode, code);
+    await fetchLiveDuelSnapshot();
+    subscribeDuelRealtime();
+    startDuelPolling();
+    return room;
+  }
+
+  function startDuelPolling() {
+    clearInterval(duelPollTimer);
+    duelPollTimer = setInterval(async () => {
+      if (!sb || !state.duelCode) return;
+      await fetchLiveDuelSnapshot();
+      const modalLive = document.getElementById('duel-live-tbody');
+      if (modalLive) modalLive.innerHTML = buildDuelRowsHtml();
+      const deltaEl = document.getElementById('duel-delta-strip');
+      if (deltaEl) deltaEl.innerHTML = buildDuelDeltaHtml();
+      const duelBanner = document.getElementById('duel-live-banner');
+      if (duelBanner) duelBanner.innerHTML = buildDuelLiveBannerHtml();
+    }, 3500);
+  }
+
+  function getOpponentDuelRow() {
+    const me = getDuelActorName().toLowerCase();
+    const rows = Object.values(liveDuelRows || {});
+    return rows.find((r) => String(r.username || '').toLowerCase() !== me) || null;
+  }
+
+  function buildDuelLiveBannerHtml() {
+    const code = state.duelCode || 'SFG-L1-LIVE-7862';
+    const roomTest = duelRoomMeta?.test_code || activeTest?.code || '421101';
+    const opp = getOpponentDuelRow();
+    const meRow = liveDuelRows[getDuelActorName()] || null;
+    const oppText = opp
+      ? `<strong>${escapeHtml(opp.username)}</strong>: ${opp.attempted || 0}/${opp.total || 50} Qs · Score <strong>${opp.score ?? 0}</strong>${opp.submitted ? ' (Submitted)' : ' (Solving Live)'}`
+      : 'Waiting for opponent in room...';
+    const myText = meRow
+      ? `<strong>${escapeHtml(meRow.username)}</strong>: ${meRow.attempted || 0}/${meRow.total || 50} Qs · Score <strong>${meRow.score ?? 0}</strong>`
+      : `<strong>${escapeHtml(getDuelActorName())}</strong>: Ready`;
+    return `
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;padding:8px 12px;margin-bottom:10px;border-radius:10px;border:1px solid var(--border);background:var(--surface);font-size:12px;">
+        <div><span class="pill pill-green">DUEL ${escapeHtml(code)}</span> · Test <strong>[${escapeHtml(roomTest)}]</strong> · ${_duelLastSyncedAt ? 'Synced ' + escapeHtml(_duelLastSyncedAt) : 'Cloud Ready'}</div>
+        <div style="display:flex;gap:12px;flex-wrap:wrap;"><span>${myText}</span><span>|</span><span>${oppText}</span></div>
+      </div>
+    `;
+  }
+
+  async function pushLiveDuelProgress(testCode, attempted, total, conf100, conf75, score = 0, submitted = false, answersMap = null) {
+    const actor = getDuelActorName();
+    const code = normalizeDuelCode(state.duelCode || 'SFG-L1-LIVE-7862') || 'SFG-L1-LIVE-7862';
+    const ansObj = answersMap && typeof answersMap === 'object' ? answersMap : getDuelAnswersMap(state.attemptsByCode?.[testCode]);
+    liveDuelRows[actor] = {
+      room_code: code,
+      username: actor,
+      role: getDuelRoleTag(),
+      test_code: testCode,
+      attempted,
+      total,
+      conf_100: conf100,
+      conf_75: conf75,
+      score,
+      submitted,
+      answers_json: ansObj,
+      updated_at: new Date().toISOString()
+    };
     if (!sb || !session.username || session.role === 'guest') return;
     try {
-      await sb.from('sfg_duel_live').upsert({
-        room_code: state.duelCode,
-        username: session.username,
+      const { error } = await sb.from(DUEL_LIVE_TABLE).upsert({
+        room_code: code,
+        username: actor,
         test_code: testCode,
         attempted,
         total,
@@ -976,22 +1187,34 @@
         conf_75: conf75,
         score,
         submitted,
+        answers_json: ansObj,
         updated_at: new Date().toISOString()
-      });
+      }, { onConflict: 'room_code,username' });
+      if (!error) _duelLastSyncedAt = new Date().toLocaleTimeString();
     } catch (e) { console.warn('Supabase duel push error:', e); }
+  }
+
+  function ingestDuelRow(row) {
+    if (!row || !row.username) return;
+    liveDuelRows[row.username] = row;
+    if (row.answers_json && typeof row.answers_json === 'object') {
+      duelRemoteAnswersByUser[row.username] = row.answers_json;
+    }
+    _duelLastSyncedAt = new Date().toLocaleTimeString();
   }
 
   async function fetchLiveDuelSnapshot() {
     if (!sb) return;
     try {
       const { data } = await sb
-        .from('sfg_duel_live')
+        .from(DUEL_LIVE_TABLE)
         .select('*')
         .eq('room_code', state.duelCode)
         .order('updated_at', { ascending: false });
       if (Array.isArray(data)) {
         liveDuelRows = {};
-        data.forEach((row) => { liveDuelRows[row.username] = row; });
+        duelRemoteAnswersByUser = {};
+        data.forEach((row) => ingestDuelRow(row));
       }
     } catch (e) { console.warn('Supabase duel fetch error:', e); }
   }
@@ -1002,16 +1225,39 @@
       .on('postgres_changes', {
         event: '*',
         schema: 'public',
-        table: 'sfg_duel_live',
+        table: DUEL_LIVE_TABLE,
         filter: `room_code=eq.${state.duelCode}`
       }, (payload) => {
         if (payload.new && payload.new.username) {
-          liveDuelRows[payload.new.username] = payload.new;
+          ingestDuelRow(payload.new);
           const modalLive = document.getElementById('duel-live-tbody');
           if (modalLive) modalLive.innerHTML = buildDuelRowsHtml();
+          const deltaEl = document.getElementById('duel-delta-strip');
+          if (deltaEl) deltaEl.innerHTML = buildDuelDeltaHtml();
+          const duelBanner = document.getElementById('duel-live-banner');
+          if (duelBanner) duelBanner.innerHTML = buildDuelLiveBannerHtml();
+          if (activeTest && !$('test-view').classList.contains('hidden')) {
+            renderActivePageOnly();
+          }
         }
       })
       .subscribe();
+
+    if (!duelRoomChannel) {
+      duelRoomChannel = sb.channel('sfg-duel-room-' + state.duelCode)
+        .on('postgres_changes', {
+          event: '*',
+          schema: 'public',
+          table: DUEL_ROOMS_TABLE,
+          filter: `room_code=eq.${state.duelCode}`
+        }, async (payload) => {
+          if (payload.new) {
+            duelRoomMeta = payload.new;
+            await pullPortalStateFromCloud(true);
+          }
+        })
+        .subscribe();
+    }
   }
 
   function buildDuelRowsHtml() {
@@ -1073,7 +1319,11 @@
     $('btn-open-admin').classList.toggle('hidden', !isAdmin);
     $('btn-upload-this-test').classList.toggle('hidden', !isAdmin);
     showHome();
-    pullPortalStateFromCloud(true);
+    pullPortalStateFromCloud(true).then(async () => {
+      await fetchLiveDuelSnapshot();
+      subscribeDuelRealtime();
+      startDuelPolling();
+    });
   }
 
   $('btn-login').addEventListener('click', () => {
@@ -1407,6 +1657,14 @@
       conf.appendChild(cell);
     });
     wrap.appendChild(conf);
+    const opp = getOpponentDuelRow();
+    if (opp && opp.test_code === activeTest.code) {
+      const oppAns = duelRemoteAnswersByUser[opp.username]?.[qNum] ?? duelRemoteAnswersByUser[opp.username]?.[String(qNum)];
+      const oppBadge = document.createElement('div');
+      oppBadge.style.cssText = 'margin-top:4px;font-family:system-ui,sans-serif;font-size:10.5px;color:var(--muted);display:flex;justify-content:space-between;';
+      oppBadge.innerHTML = `<span>Duel Rival: <strong>${escapeHtml(opp.username)}</strong></span><span>${oppAns ? 'Picked (' + String(oppAns).toUpperCase() + ')' : 'Pending'}</span>`;
+      wrap.appendChild(oppBadge);
+    }
     return wrap;
   }
 
@@ -1526,6 +1784,11 @@
     const pg = dynamicPages[currentPageIdx];
     const content = $('paper-content');
     content.innerHTML = '';
+
+    const duelBannerWrap = document.createElement('div');
+    duelBannerWrap.id = 'duel-live-banner';
+    duelBannerWrap.innerHTML = buildDuelLiveBannerHtml();
+    content.appendChild(duelBannerWrap);
 
     const hdr = document.createElement('div');
     hdr.className = 'paper-meta-header';
@@ -1816,33 +2079,44 @@
   /* ---------- LIVE DUEL (DIRECT CODE DISPLAY, NO INPUT FIELD) ---------- */
   $('btn-open-duel').addEventListener('click', async () => {
     setSegActive('btn-open-duel');
+    const targetTestCode = activeTest?.code || '421101';
+    await ensureDuelRoomCloud(targetTestCode, state.duelCode);
     await fetchLiveDuelSnapshot();
     subscribeDuelRealtime();
+    startDuelPolling();
     const syncStatus = sb
-      ? '<span class="pill pill-green">Supabase Live Connected</span>'
-      : '<span class="pill pill-amber">Local Mode — Paste Supabase URL/Key in HTML</span>';
+      ? '<span class="pill pill-green">Server Cloud Dual Live</span>'
+      : '<span class="pill pill-amber">Link Supabase Cloud for Cross-Device Dual</span>';
     openModal(`
       <div class="modal-head">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
-          <h3>Live Online Duel</h3>
+          <h3>Dual Live Challenge (Server Cloud)</h3>
           ${syncStatus}
         </div>
         <button class="btn btn-sm" id="m-close">Close</button>
       </div>
-      <p style="font-size:13px;color:var(--muted);margin-top:0;">Share this room code with friends who have access to your portal:</p>
+      <p style="font-size:13px;color:var(--muted);margin-top:0;">
+        Both <strong>Admin</strong> and <strong>User</strong> use the <strong>exact same room code</strong> and test to solve live questions together over Supabase:
+      </p>
       <div class="duel-code-box">
-        <span id="duel-code-val">${state.duelCode}</span>
-        <button class="btn btn-sm btn-primary" id="btn-copy-duel">Copy Code</button>
+        <span id="duel-code-val">${escapeHtml(state.duelCode)}</span>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-sm" id="btn-new-duel-code">New Code</button>
+          <button class="btn btn-sm btn-primary" id="btn-copy-duel">Copy Code</button>
+        </div>
       </div>
       <div style="display:flex;gap:8px;align-items:center;margin-top:10px;flex-wrap:wrap;">
-        <input id="duel-join-in" type="text" placeholder="Paste friend's duel room code..." style="flex:1;min-width:190px;padding:8px 11px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:13px;" />
-        <button class="btn btn-sm btn-gold" id="btn-join-duel">Join Room</button>
+        <select id="duel-test-sel" style="padding:8px 10px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:12.5px;">
+          ${SCHEDULE.map((t) => `<option value="${t.code}"${t.code === (duelRoomMeta?.test_code || targetTestCode) ? ' selected' : ''}>${t.label} [${t.code}]</option>`).join('')}
+        </select>
+        <input id="duel-join-in" type="text" value="${escapeHtml(state.duelCode)}" placeholder="Enter shared dual room code..." style="flex:1;min-width:170px;padding:8px 11px;border-radius:8px;border:1px solid var(--border);background:var(--surface-2);color:var(--text);font-size:13px;" />
+        <button class="btn btn-sm btn-gold" id="btn-join-duel">Sync &amp; Enter Dual</button>
       </div>
       <div id="duel-delta-strip" style="margin-top:12px;">${buildDuelDeltaHtml()}</div>
       <div style="margin-top:14px;">
-        <h4 style="margin:0 0 8px;font-size:13px;">Competition History &amp; Live Progress</h4>
+        <h4 style="margin:0 0 8px;font-size:13px;">Live Dual Leaderboard &amp; Question Progress</h4>
         <table class="tbl">
-          <thead><tr><th>Participant</th><th>Test</th><th>Score</th><th>Status</th></tr></thead>
+          <thead><tr><th>Participant</th><th>Test</th><th>Score</th><th>Live Status</th></tr></thead>
           <tbody id="duel-live-tbody">
             ${buildDuelRowsHtml()}
           </tbody>
@@ -1855,26 +2129,33 @@
       $('btn-copy-duel').textContent = 'Copied!';
       setTimeout(() => { if ($('btn-copy-duel')) $('btn-copy-duel').textContent = 'Copy Code'; }, 1200);
     });
+    $('btn-new-duel-code').addEventListener('click', async () => {
+      const rand = 'SFG-DUAL-' + Math.floor(1000 + Math.random() * 9000);
+      const selCode = $('duel-test-sel')?.value || targetTestCode;
+      await ensureDuelRoomCloud(selCode, rand);
+      if (session.role === 'admin') await pushPortalStateToCloud();
+      $('duel-code-val').textContent = rand;
+      $('duel-join-in').value = rand;
+      await joinDuelRoomCloud(rand);
+      $('duel-live-tbody').innerHTML = buildDuelRowsHtml();
+      $('duel-delta-strip').innerHTML = buildDuelDeltaHtml();
+    });
     $('btn-join-duel').addEventListener('click', async () => {
-      const code = ($('duel-join-in')?.value || '').trim().toUpperCase();
+      const code = normalizeDuelCode($('duel-join-in')?.value || state.duelCode);
+      const selCode = $('duel-test-sel')?.value || targetTestCode;
       if (!code) return;
-      if (duelChannel && sb) {
-        try { sb.removeChannel(duelChannel); } catch {}
-        duelChannel = null;
-      }
       state.duelCode = code;
-      saveState();
-      $('duel-code-val').textContent = code;
-      liveDuelRows = {};
-      await fetchLiveDuelSnapshot();
-      subscribeDuelRealtime();
-      const tbody = document.getElementById('duel-live-tbody');
-      if (tbody) tbody.innerHTML = buildDuelRowsHtml();
-      const delta = document.getElementById('duel-delta-strip');
-      if (delta) delta.innerHTML = buildDuelDeltaHtml();
-      if (activeTest && !$('test-view').classList.contains('hidden')) {
-        renderOMR();
+      if (session.role === 'admin') {
+        await ensureDuelRoomCloud(selCode, code);
+        await pushPortalStateToCloud();
       }
+      const room = await joinDuelRoomCloud(code);
+      $('duel-code-val').textContent = code;
+      $('duel-live-tbody').innerHTML = buildDuelRowsHtml();
+      $('duel-delta-strip').innerHTML = buildDuelDeltaHtml();
+      const launchCode = room?.test_code || selCode;
+      closeModal();
+      if (SCHEDULE.some((t) => t.code === launchCode)) openTest(launchCode);
     });
   });
 
