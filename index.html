@@ -1415,7 +1415,16 @@
       right, wrong, blank, total,
       recorded_at: new Date().toLocaleString()
     };
-    state.duelRankHistory.unshift(entry);
+    const dedupeIdx = state.duelRankHistory.findIndex(
+      (r) => normalizeDuelCode(r.room_code || '') === code &&
+             String(r.test_code) === String(testCode) &&
+             String(r.username || '').toLowerCase() === actor.toLowerCase()
+    );
+    if (dedupeIdx >= 0) {
+      state.duelRankHistory[dedupeIdx] = entry;
+    } else {
+      state.duelRankHistory.unshift(entry);
+    }
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
     if (sb && session.username && session.role !== 'guest') {
       sb.from('sfg_portal_state').upsert({
@@ -1436,14 +1445,15 @@
         .like('id', `duel_rank_${code}_%`);
       if (error || !Array.isArray(data) || !data.length) return;
       state.duelRankHistory = Array.isArray(state.duelRankHistory) ? state.duelRankHistory : [];
-      const seen = new Set(state.duelRankHistory.map((x) => x.id));
+      const byKey = new Map();
+      const makeKey = (d) => `${normalizeDuelCode(d.room_code || '')}|${d.test_code}|${String(d.username || '').toLowerCase()}`;
+      state.duelRankHistory.forEach((d) => { if (d && d.test_code) byKey.set(makeKey(d), d); });
       data.forEach((row) => {
         const d = row?.data;
-        if (d && d.id && !seen.has(d.id)) {
-          state.duelRankHistory.push(d);
-          seen.add(d.id);
-        }
+        if (!d || !d.test_code) return;
+        byKey.set(makeKey(d), d);
       });
+      state.duelRankHistory = Array.from(byKey.values());
       state.duelRankHistory.sort((a, b) => String(b.recorded_at || '').localeCompare(String(a.recorded_at || '')));
       try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
     } catch (e) {
@@ -1609,7 +1619,8 @@
       enterPortal('admin', 'Pailot Maibam');
       return;
     }
-    if (u.toLowerCase() === 'friendofmine') {
+    const uLow = u.toLowerCase();
+    if (uLow === 'friendofmine' || uLow === 'friendsofmine' || uLow === 'friend') {
       $('gw-error').textContent = '';
       enterPortal('user', 'Friendofmine');
       return;
