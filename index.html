@@ -1067,6 +1067,11 @@
   let duelRemoteAnswersByUser = {};
   let _duelLastSyncedAt = '';
 
+  function duelCodeForTest(testCode) {
+    const c = String(testCode || '421101').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
+    return 'SFG-L1-' + c;
+  }
+
   function normalizeDuelCode(raw) {
     return String(raw || '').trim().toUpperCase().replace(/[^A-Z0-9_-]/g, '');
   }
@@ -1252,8 +1257,11 @@
     const meKey = getDuelActorName().toLowerCase();
     const meRow = scoped.find((r) => String(r.username || '').toLowerCase() === meKey) || null;
     const opp = getOpponentDuelRow();
+    const bothDoneBanner = !!(meRow?.submitted && opp?.submitted);
     const oppText = opp
-      ? `<strong>${escapeHtml(opp.username)}</strong>: ${opp.attempted || 0}/${opp.total || 50} Qs${opp.submitted ? ' · Score <strong>' + (opp.score ?? 0) + '</strong> (Submitted)' : ' (Solving Live)'}`
+      ? (bothDoneBanner
+          ? `<strong>${escapeHtml(opp.username)}</strong>: ${opp.attempted || 0}/${opp.total || 50} Qs · Score <strong>${opp.score ?? 0}</strong> (Submitted)`
+          : `<strong>${escapeHtml(opp.username)}</strong>: ${opp.submitted ? 'Submitted (Hidden until both finish)' : 'In Progress (Hidden)'}`)
       : 'Waiting for opponent in room...';
     const myText = meRow
       ? `<strong>${escapeHtml(meRow.username)}</strong>: ${meRow.attempted || 0}/${meRow.total || 50} Qs${meRow.submitted ? ' · Score <strong>' + (meRow.score ?? 0) + '</strong>' : ' (In Progress)'}`
@@ -1547,10 +1555,19 @@
     if (!rows.length) {
       return state.duelHistory.map((r) => `<tr><td>${escapeHtml(r.user)}</td><td>${escapeHtml(r.test)}</td><td>${r.score}</td><td>${escapeHtml(r.note)}</td></tr>`).join('');
     }
+    const meKeyRows = getDuelActorName().toLowerCase();
+    const meRowObj = rows.find((x) => String(x.username || '').toLowerCase() === meKeyRows);
+    const oppRowObj = rows.find((x) => String(x.username || '').toLowerCase() !== meKeyRows);
+    const revealAll = !!(meRowObj?.submitted && oppRowObj?.submitted);
     return rows.map((r, idx) => {
-      const rank = idx + 1;
-      const status = r.submitted ? `Submitted (${r.score})` : `${r.attempted}/${r.total} attempted (100%:${r.conf_100}, 75%:${r.conf_75})`;
-      return `<tr><td><strong>#${rank}</strong></td><td>${escapeHtml(r.username)}</td><td>${escapeHtml(r.test_code)}</td><td>${r.submitted ? r.score : '—'}</td><td>${status}</td></tr>`;
+      const isMe = String(r.username || '').toLowerCase() === meKeyRows;
+      const show = isMe || revealAll;
+      const rank = revealAll ? `#${idx + 1}` : '—';
+      const status = show
+        ? (r.submitted ? `Submitted (${r.score})` : `${r.attempted}/${r.total} attempted (100%:${r.conf_100}, 75%:${r.conf_75})`)
+        : (r.submitted ? 'Submitted (Hidden until both finish)' : 'In Progress (Hidden)');
+      const scoreCell = (show && r.submitted) ? r.score : '—';
+      return `<tr><td><strong>${rank}</strong></td><td>${escapeHtml(r.username)}</td><td>${escapeHtml(r.test_code)}</td><td>${scoreCell}</td><td>${status}</td></tr>`;
     }).join('');
   }
 
@@ -1778,6 +1795,23 @@
     ensureAttempt(code);
     currentPageIdx = 0;
 
+    // Bind duel room code directly to this test number
+    const nextRoomCode = duelCodeForTest(code);
+    if (state.duelCode !== nextRoomCode) {
+      state.duelCode = nextRoomCode;
+      liveDuelRows = {};
+      duelRemoteAnswersByUser = {};
+      if (duelChannel && sb) { try { sb.removeChannel(duelChannel); } catch {} duelChannel = null; }
+      if (duelRoomChannel && sb) { try { sb.removeChannel(duelRoomChannel); } catch {} duelRoomChannel = null; }
+      ensureDuelRoomCloud(code, nextRoomCode).then(async () => {
+        await fetchLiveDuelSnapshot();
+        subscribeDuelRealtime();
+        startDuelPolling();
+        const duelBanner = document.getElementById('duel-live-banner');
+        if (duelBanner) duelBanner.innerHTML = buildDuelLiveBannerHtml();
+      });
+    }
+
     $('home-view').classList.add('hidden');
     $('test-view').classList.remove('hidden');
     $('active-test-heading').textContent = `${activeTest.label} [${activeTest.code}]`;
@@ -1943,10 +1977,11 @@
     wrap.appendChild(conf);
     const opp = getOpponentDuelRow();
     if (opp && opp.test_code === activeTest.code) {
-      const oppAns = duelRemoteAnswersByUser[opp.username]?.[qNum] ?? duelRemoteAnswersByUser[opp.username]?.[String(qNum)];
+      const bothSubmitted = !!(att.submitted && opp.submitted);
+      const oppAns = bothSubmitted ? (duelRemoteAnswersByUser[opp.username]?.[qNum] ?? duelRemoteAnswersByUser[opp.username]?.[String(qNum)]) : null;
       const oppBadge = document.createElement('div');
       oppBadge.style.cssText = 'margin-top:4px;font-family:system-ui,sans-serif;font-size:10.5px;color:var(--muted);display:flex;justify-content:space-between;';
-      oppBadge.innerHTML = `<span>Duel Rival: <strong>${escapeHtml(opp.username)}</strong></span><span>${oppAns ? 'Picked (' + String(oppAns).toUpperCase() + ')' : 'Pending'}</span>`;
+      oppBadge.innerHTML = `<span>Duel Rival: <strong>${escapeHtml(opp.username)}</strong></span><span>${bothSubmitted ? (oppAns ? 'Picked (' + String(oppAns).toUpperCase() + ')' : 'Blank') : 'Hidden until both submit'}</span>`;
       wrap.appendChild(oppBadge);
     }
     return wrap;
@@ -2265,11 +2300,37 @@
 
       const submittedCode = activeTest.code;
       const submittedLabel = activeTest.label;
+      // Check if rival in this test's duel room has already submitted
+      const oppNow = getOpponentDuelRow();
+      const rivalSubmitted = !!(oppNow && oppNow.test_code === submittedCode && oppNow.submitted);
+      let dualCompareHtml = '';
+      if (rivalSubmitted) {
+        const oppAnsMap = duelRemoteAnswersByUser[oppNow.username] || oppNow.answers_json || {};
+        const oppStats = computeDuelScoreFromMap(submittedCode, oppAnsMap);
+        const gap = +(score - Number(oppNow.score ?? oppStats.score ?? 0)).toFixed(2);
+        const winner = gap > 0 ? getDuelActorName() : (gap < 0 ? oppNow.username : 'Tie');
+        dualCompareHtml = `
+          <div style="margin:12px 0;padding:12px;border:1px solid #f59e0b;border-radius:10px;background:var(--accent-gold-soft);">
+            <div style="font-size:13px;font-weight:800;margin-bottom:8px;">Dual Comparison Unlocked (Both Submitted) — Winner: ${escapeHtml(winner)}</div>
+            <table class="tbl">
+              <thead><tr><th>Participant</th><th>Score</th><th>Correct</th><th>Wrong</th><th>Attempted</th></tr></thead>
+              <tbody>
+                <tr><td><strong>${escapeHtml(getDuelActorName())} (You)</strong></td><td><strong>${score}</strong></td><td style="color:#15803d;">${right}</td><td style="color:#b91c1c;">${wrong}</td><td>${right + wrong}/${questions.length}</td></tr>
+                <tr><td><strong>${escapeHtml(oppNow.username)}</strong></td><td><strong>${oppNow.score ?? oppStats.score}</strong></td><td style="color:#15803d;">${oppStats.right}</td><td style="color:#b91c1c;">${oppStats.wrong}</td><td>${oppStats.attempted}/${questions.length}</td></tr>
+              </tbody>
+            </table>
+            <div style="font-size:12px;margin-top:6px;color:var(--muted);">Score Gap (You − Rival): <strong>${gap >= 0 ? '+' + gap : gap}</strong></div>
+          </div>`;
+      } else if (oppNow && oppNow.test_code === submittedCode) {
+        dualCompareHtml = `<div style="margin:10px 0;padding:10px 12px;border-radius:8px;border:1px dashed var(--border);font-size:12.5px;color:var(--muted);">You submitted first. <strong>${escapeHtml(oppNow.username)}</strong> has not submitted yet — side-by-side comparison will appear once both submit.</div>`;
+      }
+
       openModal(`
         <div class="modal-head">
-          <h3>${isAuto ? 'Auto-Submitted — ' : 'Result Analysis — '}${escapeHtml(submittedLabel)}</h3>
+          <h3>${isAuto ? 'Auto-Submitted — ' : 'Result Analysis — '}${escapeHtml(submittedLabel)} <span class="pill">[${escapeHtml(submittedCode)}]</span></h3>
           <button class="btn btn-sm" id="m-close">Close</button>
         </div>
+        ${dualCompareHtml}
         <div style="margin-bottom:10px;">${buildCalibrationHtml(submittedCode, questions, att)}</div>
         <div style="display:grid;grid-template-columns:repeat(4,1fr);gap:10px;margin-bottom:14px;">
           <div class="stat-card"><h3>Score</h3><div class="big">${score}</div></div>
@@ -2913,7 +2974,8 @@
         const optsHtml = (it.q.options || []).map((opt, oi) => {
           const l = letters[oi];
           const isAns = l === String(it.q.answer || '').toLowerCase();
-          return `<div class="opt${isAns ? ' ans' : ''}"><strong>${l})</strong> ${escapeHtml(opt)}${isAns ? ' ✓' : ''}</div>`;
+          const isWrongPick = it.userAns && l === String(it.userAns).toLowerCase() && !isAns;
+          return `<div class="opt${isAns ? ' ans' : ''}" style="${isWrongPick ? 'color:#b91c1c;font-weight:700;' : ''}"><strong>${l})</strong> ${escapeHtml(opt)}${isAns ? ' ✓ (Correct)' : (isWrongPick ? ' ✗ (Your Wrong Mark)' : '')}</div>`;
         }).join('');
         return `
           <div class="q-card">
@@ -2984,6 +3046,7 @@
         lines.push(it.q.stem || '');
         const letters = ['a', 'b', 'c', 'd'];
         (it.q.options || []).forEach((opt, oi) => lines.push(`- ${letters[oi]}) ${opt}`));
+        if (it.userAns) lines.push(`- **Your Marked Option (Wrong):** ${String(it.userAns).toUpperCase()}`);
         lines.push(`- **Correct Answer:** ${(it.q.answer || '').toUpperCase()}`);
         lines.push(`- **Full Explanation:** ${it.q.explanation || 'No explanation provided.'}`);
         lines.push('');
@@ -3003,6 +3066,7 @@
         origin: it.origin || it.confText,
         stem: it.q.stem,
         options: it.q.options,
+        your_marked_option: it.userAns || '',
         answer: it.q.answer,
         explanation: it.q.explanation || ''
       }));
@@ -3039,6 +3103,7 @@
             q,
             flagged: !!att.flags[n] || fromWrongRep || correctedAfterMistake,
             confText: confLabel,
+            userAns: (curAns && correctKey && curAns !== correctKey) ? curAns : '',
             origin: fromWrongRep ? 'Repractice Wrong → Right' : (correctedAfterMistake ? 'Mistake → Right' : (att.conf[n] ? `Conf: ${att.conf[n]}%` : 'Flagged'))
           });
         }
@@ -3080,7 +3145,8 @@
         const optsHtml = (it.q.options || []).map((opt, oi) => {
           const l = letters[oi];
           const isAns = l === String(it.q.answer || '').toLowerCase();
-          return `<div class="opt${isAns ? ' ans' : ''}"><strong>${l})</strong> ${escapeHtml(opt)}${isAns ? ' ✓' : ''}</div>`;
+          const isWrongPick = it.userAns && l === String(it.userAns).toLowerCase() && !isAns;
+          return `<div class="opt${isAns ? ' ans' : ''}" style="${isWrongPick ? 'color:#b91c1c;font-weight:700;' : ''}"><strong>${l})</strong> ${escapeHtml(opt)}${isAns ? ' ✓ (Correct)' : (isWrongPick ? ' ✗ (Your Wrong Mark)' : '')}</div>`;
         }).join('');
         return `
           <div class="q-card">
@@ -3141,6 +3207,7 @@
         lines.push(`## ${idx + 1}. ${it.test.label} [${it.test.code}] · Q.${it.qNum} (${it.origin || it.confText})`);
         lines.push(it.q.stem || '');
         (it.q.options || []).forEach((opt, oi) => lines.push(`- ${letters[oi]}) ${opt}`));
+        if (it.userAns) lines.push(`- **Your Marked Option (Wrong):** ${String(it.userAns).toUpperCase()}`);
         lines.push(`- **Correct Answer:** ${(it.q.answer || '').toUpperCase()}`);
         lines.push(`- **Full Explanation:** ${it.q.explanation || 'No explanation provided.'}`);
         lines.push('');
