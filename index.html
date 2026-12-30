@@ -1124,11 +1124,11 @@
     return { score, right, wrong, attempted };
   }
 
-  async function ensureDuelRoomCloud(testCode, forceCode = '') {
+  async function ensureDuelRoomCloud(testCode, forceCode = '', extra = {}) {
     const code = normalizeDuelCode(forceCode || state.duelCode || 'SFG-L1-LIVE-7862') || 'SFG-L1-LIVE-7862';
     state.duelCode = code;
     const qs = state.questionsByCode?.[testCode] || [];
-    const payload = {
+    const payload = Object.assign({
       room_code: code,
       test_code: testCode,
       test_label: (SCHEDULE.find((t) => t.code === testCode)?.label) || `Test ${testCode}`,
@@ -1137,7 +1137,7 @@
       question_count: qs.length || 50,
       status: 'active',
       updated_at: new Date().toISOString()
-    };
+    }, extra);
     if (!duelRoomMeta || duelRoomMeta.room_code !== code) {
       duelRoomMeta = Object.assign({ created_at: new Date().toISOString() }, payload);
     } else {
@@ -2536,15 +2536,20 @@
       setTimeout(() => { if ($('btn-copy-duel')) $('btn-copy-duel').textContent = 'Copy Code'; }, 1200);
     });
     $('btn-new-duel-code').addEventListener('click', async () => {
-      const rand = 'SFG-DUAL-' + Math.floor(1000 + Math.random() * 9000);
       const selCode = $('duel-test-sel')?.value || targetTestCode;
-      await ensureDuelRoomCloud(selCode, rand);
+      const baseCode = duelCodeForTest(selCode);
+      const rand = `${baseCode}-${Math.floor(1000 + Math.random() * 9000)}`;
+      if (_lobbyPhase !== 'idle' && !confirm(`Rotate active duel room from ${state.duelCode} to ${rand}? Your rival must also switch to ${rand} to stay in the same lobby.`)) {
+        return;
+      }
+      await ensureDuelRoomCloud(selCode, rand, { rotated_from: state.duelCode, status: 'rotating' });
       if (session.role === 'admin') await pushPortalStateToCloud();
       $('duel-code-val').textContent = rand;
       $('duel-join-in').value = rand;
       await joinDuelRoomCloud(rand);
       $('duel-live-tbody').innerHTML = buildDuelRowsHtml();
       $('duel-delta-strip').innerHTML = buildDuelDeltaHtml();
+      showSyncToast(`Room rotated to ${rand} — share this code with your rival.`);
     });
     $('btn-join-duel').addEventListener('click', async () => {
       const code = normalizeDuelCode($('duel-join-in')?.value || state.duelCode);
@@ -3763,13 +3768,56 @@
     await pushLiveDuelProgress(testCode, 0, getDuelQuestionCount(testCode), 0, 0, 0, false, {});
     subscribeDuelRealtime();
 
+    let _sharedCountdownEndMs = 0;
+
+    async function claimSharedCountdownMs(room, fallbackMs = 7000) {
+      const existingIso = room?.countdown_end_at;
+      if (existingIso) {
+        const parsed = Date.parse(existingIso);
+        if (!Number.isNaN(parsed) && parsed > Date.now() - 1500) {
+          return parsed;
+        }
+      }
+      const targetMs = Date.now() + fallbackMs;
+      const targetIso = new Date(targetMs).toISOString();
+      duelRoomMeta = Object.assign({}, duelRoomMeta || {}, { countdown_end_at: targetIso });
+      if (sb) {
+        try {
+          const { data } = await sb
+            .from(DUEL_ROOMS_TABLE)
+            .update({ countdown_end_at: targetIso, updated_at: new Date().toISOString() })
+            .eq('room_code', roomCode)
+            .is('countdown_end_at', null)
+            .select('countdown_end_at')
+            .maybeSingle();
+          if (data?.countdown_end_at) {
+            const serverMs = Date.parse(data.countdown_end_at);
+            if (!Number.isNaN(serverMs)) return serverMs;
+          }
+          const { data: latest } = await sb
+            .from(DUEL_ROOMS_TABLE)
+            .select('countdown_end_at')
+            .eq('room_code', roomCode)
+            .maybeSingle();
+          if (latest?.countdown_end_at) {
+            const latestMs = Date.parse(latest.countdown_end_at);
+            if (!Number.isNaN(latestMs)) return latestMs;
+          }
+        } catch (e) {
+          console.warn('Shared countdown sync fallback:', e);
+        }
+      }
+      return targetMs;
+    }
+
     const begin7sCountdown = (targetMs) => {
       if (_lobbyPhase === 'countdown') return;
       _lobbyPhase = 'countdown';
       clearInterval(_lobbyPollTimer);
       _lobbyTargetEndMs = targetMs || (Date.now() + 7000);
+      _sharedCountdownEndMs = _lobbyTargetEndMs;
       const st = $('lobby-status-lbl');
-      if (st) st.textContent = 'Rival joined! Starting Live Duel in...';
+      if (st) st.textContent = 'Rival joined! Synchronized 7s countdown...';
       $('lobby-fallback-actions')?.classList.add('hidden');
       clearInterval(_lobbyWaitTimer);
       const tick7 = () => {
@@ -3783,7 +3831,7 @@
         }
       };
       tick7();
-      _lobbyWaitTimer = setInterval(tick7, 250);
+      _lobbyWaitTimer = setInterval(tick7, 150);
     };
 
     const isFreshRival = (row) => {
@@ -3800,9 +3848,25 @@
     _lobbyPollTimer = setInterval(async () => {
       if (_lobbyPhase !== 'waiting' || document.hidden) return;
       await fetchLiveDuelSnapshot();
+      let latestRoom = duelRoomMeta;
+      if (sb) {
+        try {
+          const { data: rm } = await sb.from(DUEL_ROOMS_TABLE).select('*').eq('room_code', roomCode).maybeSingle();
+          if (rm) {
+            latestRoom = rm;
+            duelRoomMeta = rm;
+            if (rm.room_code && normalizeDuelCode(rm.room_code) !== roomCode) {
+              showSyncToast(`Host rotated room to ${rm.room_code}`);
+              startPreTestDuelLobby(testCode, normalizeDuelCode(rm.room_code));
+              return;
+            }
+          }
+        } catch {}
+      }
       const rival = Object.values(liveDuelRows || {}).find(isFreshRival);
-      if (rival) {
-        begin7sCountdown(Date.now() + 7000);
+      if (rival || latestRoom?.countdown_end_at) {
+        const syncedMs = await claimSharedCountdownMs(latestRoom, 7000);
+        begin7sCountdown(syncedMs);
       }
     }, 1200);
 
