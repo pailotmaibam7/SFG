@@ -228,7 +228,7 @@
     }
     @media (max-width: 1080px) { .test-layout { grid-template-columns: 1fr; } }
 
-    .paper-shell {
+    .paper-shell { scroll-margin-top: 84px;
       background: var(--surface); border: 1px solid var(--border); border-radius: 14px; overflow: hidden;
       display: flex; flex-direction: column;
     }
@@ -269,7 +269,7 @@
     @media (max-width: 720px) { .sfg-col:first-child { border-right: none; padding-right: 0; } }
 
     /* Atomic Question Card (never splits across columns or pages) */
-    .sfg-q {
+    .sfg-q { scroll-margin-top: 90px;
       break-inside: avoid; page-break-inside: avoid;
       margin-bottom: 14px; font-family: Georgia, "Times New Roman", serif;
       font-size: 13.5px; line-height: 1.48;
@@ -1602,7 +1602,7 @@
       ? list[((tickerIdx % list.length) + list.length) % list.length]
       : 'Upload questions with explanations in Admin Upload to populate live answer-section facts.';
     if ($('gw-ticker-text')) $('gw-ticker-text').textContent = text;
-    if ($('app-ticker-text')) $('app-ticker-text').textContent = text;
+    if ($('app-ticker-text')) $('app-ticker-text').textContent = activeTest ? '' : text;
   }
   function startTicker() {
     clearInterval(tickerTimer);
@@ -1674,6 +1674,7 @@
     activeTest = null;
     $('test-view').classList.add('hidden');
     $('home-view').classList.remove('hidden');
+    if ($('app-bottom-ticker')) $('app-bottom-ticker').classList.remove('hidden');
     $('timer-pill').classList.add('hidden');
 
     const attemptedCount = SCHEDULE.filter((t) => state.attemptsByCode[t.code]?.submitted).length;
@@ -1824,6 +1825,7 @@
 
     $('home-view').classList.add('hidden');
     $('test-view').classList.remove('hidden');
+    if ($('app-bottom-ticker')) $('app-bottom-ticker').classList.add('hidden');
     $('active-test-heading').textContent = `${activeTest.label} [${activeTest.code}]`;
     $('timer-pill').classList.remove('hidden');
     resetExamTimer();
@@ -1943,7 +1945,7 @@
       const isSel = att.answers[qNum] === letter;
       const isElim = !!(att.elim[qNum] && att.elim[qNum][letter]);
       o.className = `sfg-opt${isSel ? ' selected' : ''}${isElim ? ' eliminated' : ''}`;
-      o.innerHTML = `<span>${letter})</span><span>${escapeHtml(optText)}</span>`;
+      o.innerHTML = `<span>${letter})</span><span>${escapeHtml(stripSfgRunningNoise(optText))}</span>`;
       if (!forMeasure) {
         o.addEventListener('click', () => {
           if ($('chk-elimination').checked) {
@@ -2381,22 +2383,39 @@
   });
 
   /* ---------- ADMIN BULK UPLOAD (PIPE OR JSON) ---------- */
+  function stripSfgRunningNoise(str) {
+    return String(str || '')
+      .replace(/SFG\s*2027\s*\|\s*Level\s*1\s*\|\s*Test\s*#?\d+\s*(?:-\s*Solutions)?\s*\|\s*Test\s*Code\s*:\s*\d+\s*\|(?:\s*Forum\s*(?:I)?AS)?/gi, ' ')
+      .replace(/Forum\s*Learning\s*Centre:.*?(?=Page\s*\d+\s*of\s*\d+|$)/gi, ' ')
+      .replace(/Page\s*\d+\s*of\s*\d+/gi, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+  }
+
   function parsePipeOrJson(raw) {
     const t = raw.trim();
     if (!t) return [];
+    let list = [];
     if (t.startsWith('[') || t.startsWith('{')) {
       const parsed = JSON.parse(t);
-      return Array.isArray(parsed) ? parsed : (parsed.questions || []);
+      list = Array.isArray(parsed) ? parsed : (parsed.questions || []);
+    } else {
+      list = t.split(/\n+/).map((line) => line.trim()).filter(Boolean).map((line) => {
+        const parts = line.split('|').map((p) => p.trim());
+        return {
+          stem: parts[0] || '',
+          options: [parts[1] || '', parts[2] || '', parts[3] || '', parts[4] || ''],
+          answer: (parts[5] || '').toLowerCase(),
+          explanation: parts[6] || ''
+        };
+      });
     }
-    return t.split(/\n+/).map((line) => line.trim()).filter(Boolean).map((line) => {
-      const parts = line.split('|').map((p) => p.trim());
-      return {
-        stem: parts[0] || '',
-        options: [parts[1] || '', parts[2] || '', parts[3] || '', parts[4] || ''],
-        answer: (parts[5] || '').toLowerCase(),
-        explanation: parts[6] || ''
-      };
-    });
+    return list.map((q) => ({
+      stem: stripSfgRunningNoise(q.stem || ''),
+      options: (q.options || ['', '', '', '']).map(stripSfgRunningNoise),
+      answer: String(q.answer || '').trim().toLowerCase(),
+      explanation: stripSfgRunningNoise(q.explanation || '')
+    }));
   }
 
   function openAdminModal(defaultCode) {
@@ -2680,27 +2699,34 @@
   }
 
   function formatMatchingStem(raw) {
-    if (!raw || !/List[\s-]*I\b/i.test(raw) || !/List[\s-]*II\b/i.test(raw)) return null;
-    // Greedy prefix skips "Match List I with List II" in the intro and anchors on the actual List I / List II headers
-    const m = raw.match(/^([\s\S]*)(List[\s-]*I(?:\s*\([^)]*\))?)\s*:?\s*([\s\S]*?)(List[\s-]*II(?:\s*\([^)]*\))?)\s*:?\s*([\s\S]*)$/i);
-    if (!m) return null;
-    const intro = m[1].trim();
-    const l1Title = m[2].trim();
-    const l1Body = m[3].trim();
-    const l2Title = m[4].trim();
-    let l2Body = m[5].trim();
+    const clean = stripSfgRunningNoise(raw);
+    if (!clean || !/List[\s-]*I\b/i.test(clean) || !/List[\s-]*II\b/i.test(clean)) return null;
+
+    // Extract Code:/tail first
+    let body = clean;
     let tail = '';
-    const tailMatch = l2Body.match(/((?:Code\s*(?:\([^)]*\))?\s*:?|Select the (?:correct )?answer|Which of the following)[\s\S]*)$/i);
-    if (tailMatch) {
+    const tailMatch = body.match(/((?:Code\s*(?:\([^)]*\))?\s*:?|Select the (?:correct )?answer|Which of the following)[\s\S]*)$/i);
+    if (tailMatch && tailMatch.index > 20) {
       tail = tailMatch[1].trim();
-      l2Body = l2Body.slice(0, tailMatch.index).trim();
+      body = body.slice(0, tailMatch.index).trim();
     }
-    const splitItems = (txt, pat) =>
-      txt.split(pat).map((s) => s.trim().replace(/[;,]+$/, '').replace(/\.$/, '')).filter(Boolean);
-    const l1Items = splitItems(l1Body, /(?=\b[A-E]\.\s+)/);
-    const l2Items = splitItems(l2Body, /(?=\b[1-9]\.\s+)/);
-    if (l1Items.length < 2 || l2Items.length < 2) return null;
-    return { intro, l1Title, l1Items, l2Title, l2Items, tail };
+
+    // Standard separated List-I ... List-II ... format
+    const m = body.match(/^([\s\S]*)(List[\s-]*I(?:\s*\([^)]*\))?)\s*:?\s*([\s\S]*?)(List[\s-]*II(?:\s*\([^)]*\))?)\s*:?\s*([\s\S]*)$/i);
+    if (m) {
+      const intro = m[1].trim();
+      const l1Title = m[2].trim();
+      const l2Title = m[4].trim();
+      const combined = (m[3] + ' ' + m[5]).trim();
+      // Interleaved table extraction (e.g. A. ... 1. ... B. ... 2. ...)
+      const tokens = combined.split(/(?=\b(?:[A-E]|[1-9])\.\s+)/).map((s) => s.trim()).filter(Boolean);
+      const l1Items = tokens.filter((tk) => /^[A-E]\.\s+/i.test(tk));
+      const l2Items = tokens.filter((tk) => /^[1-9]\.\s+/.test(tk));
+      if (l1Items.length >= 2 && l2Items.length >= 2) {
+        return { intro, l1Title, l1Items, l2Title, l2Items, tail };
+      }
+    }
+    return null;
   }
 
   function escapeHtml(str) {
@@ -3643,6 +3669,7 @@
 
     $('home-view').classList.add('hidden');
     $('test-view').classList.remove('hidden');
+    if ($('app-bottom-ticker')) $('app-bottom-ticker').classList.add('hidden');
     const modeTag = mode === 'duel'
       ? ` · DUEL [${_currentRunRoomCode}]`
       : (mode === 'repractice' ? ' · REPRACTICE (ONLINE HISTORY)' : ' · SOLO');
