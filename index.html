@@ -650,7 +650,15 @@
     </div>
   </main>
 
-  <footer class="sfg-build-stamp">PAILOT TECH PORTAL · SFG 2027 v6.7 · Mistake Book Excludes Moved Revision Qs</footer>
+  <footer class="sfg-build-stamp">PAILOT TECH PORTAL · SFG 2027 v7.0 · Pre-Test Duel Lobby (25s→7s) · Online-Only Repractice History</footer>
+  <div class="bottom-ticker" id="app-bottom-ticker">
+    <div class="gw-ticker-text" id="app-ticker-text">Loading live answer-section facts...</div>
+    <div class="ticker-controls">
+      <button id="app-t-prev" title="Previous">‹</button>
+      <button id="app-t-toggle" title="Pause/Resume">❚❚</button>
+      <button id="app-t-next" title="Next">›</button>
+    </div>
+  </div>
 </section>
 <div class="sfg-toast-wrap" id="sfg-toast-wrap"></div>
 
@@ -779,13 +787,15 @@
 
   /* ---------- HELPERS ---------- */
   const $ = (id) => document.getElementById(id);
-  function applyTheme(t) {
+  function applyTheme(t, skipSave = false) {
     state.theme = t;
     document.documentElement.setAttribute('data-theme', t);
     const label = t === 'dark' ? 'Light Mode' : 'Dark Mode';
     if ($('btn-theme')) $('btn-theme').textContent = label;
     if ($('btn-gw-theme')) $('btn-gw-theme').textContent = label;
-    saveState();
+    if (!skipSave) {
+      try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+    }
   }
   function toggleTheme() { applyTheme(state.theme === 'dark' ? 'light' : 'dark'); }
 
@@ -1110,7 +1120,7 @@
       if (k && u === k) right++;
       else if (k) wrong++;
     });
-    const score = +(right * 2 - wrong * 0.66).toFixed(2);
+    const score = +(right * 2 - (wrong * 2) / 3).toFixed(2);
     return { score, right, wrong, attempted };
   }
 
@@ -1220,7 +1230,7 @@
   function startDuelPolling() {
     clearInterval(duelPollTimer);
     duelPollTimer = setInterval(async () => {
-      if (!sb || !state.duelCode) return;
+      if (document.hidden || !sb || !state.duelCode) return;
       await fetchLiveDuelSnapshot();
       const modalLive = document.getElementById('duel-live-tbody');
       if (modalLive) modalLive.innerHTML = buildDuelRowsHtml();
@@ -2267,7 +2277,7 @@
         else if (k && u === k) right++;
         else if (k) wrong++;
       });
-      const score = +(right * 2 - wrong * 0.66).toFixed(2);
+      const score = +(right * 2 - (wrong * 2) / 3).toFixed(2);
       att.initialWrong = att.initialWrong || {};
       questions.forEach((q, i) => {
         const n = i + 1;
@@ -3341,7 +3351,7 @@
   });
 
   /* ---------- BOOT ---------- */
-  applyTheme(state.theme || 'light');
+  applyTheme(state.theme || 'light', true);
   applyPhotos();
   updateSlotPill();
   updateCloudLinkButton();
@@ -3595,6 +3605,402 @@
     _audioPlaying = true;
     $('aud-toggle').textContent = 'Stop Ambient';
   });
+
+
+  /* =====================================================================
+     V7.0 ENGINE:
+     1) Pre-Test Duel Lobby (Solo vs Live Duel -> 25s Wait -> 7s Countdown)
+     2) Timestamp-synced countdown (clock-skew & background-tab safe)
+     3) Online-Only Repractice History (no room code, stored in Supabase)
+     4) In-Modal Submit Confirmation (replaces browser confirm())
+     5) Unified History & Rankings with Test # and Room Code
+     6) WARMUP isolation from duel state
+  ===================================================================== */
+  let _lobbyWaitTimer = null;
+  let _lobbyPollTimer = null;
+  let _lobbyTargetEndMs = 0;
+  let _lobbyPhase = 'idle'; // 'idle' | 'waiting' | 'countdown'
+  let _currentRunMode = 'solo'; // 'solo' | 'duel' | 'repractice'
+  let _currentRunRoomCode = '';
+  window._onlineRepracticeHistory = [];
+
+  function enterTestWorkspaceDirectly(code, mode = 'solo', roomCode = '') {
+    activeTest = SCHEDULE.find((t) => t.code === code);
+    if (!activeTest) return;
+    _currentRunMode = mode;
+    _currentRunRoomCode = mode === 'duel' ? (roomCode || duelCodeForTest(code)) : '';
+    ensureAttempt(code);
+    currentPageIdx = 0;
+
+    if (mode === 'duel' && code !== 'WARMUP') {
+      state.duelCode = _currentRunRoomCode;
+    }
+
+    $('home-view').classList.add('hidden');
+    $('test-view').classList.remove('hidden');
+    const modeTag = mode === 'duel'
+      ? ` · DUEL [${_currentRunRoomCode}]`
+      : (mode === 'repractice' ? ' · REPRACTICE (ONLINE HISTORY)' : ' · SOLO');
+    $('active-test-heading').textContent = `${activeTest.label} [${activeTest.code}]${modeTag}`;
+    $('timer-pill').classList.remove('hidden');
+    resetExamTimer();
+    renderTestWorkspace();
+    if (mode === 'duel') {
+      startExamTimer();
+    }
+  }
+
+  function clearLobbyTimers() {
+    clearInterval(_lobbyWaitTimer);
+    clearInterval(_lobbyPollTimer);
+    _lobbyWaitTimer = null;
+    _lobbyPollTimer = null;
+    _lobbyPhase = 'idle';
+  }
+
+  // Override openTest to show Pre-Test Duel Pop-Up (except for WARMUP / repractice)
+  const _v6OpenTest = openTest;
+  openTest = function(code, opts = {}) {
+    if (opts && opts.direct) {
+      enterTestWorkspaceDirectly(code, opts.mode || 'solo', opts.roomCode || '');
+      return;
+    }
+    const t = SCHEDULE.find((x) => x.code === code);
+    if (!t || code === 'WARMUP') {
+      enterTestWorkspaceDirectly(code, 'solo', '');
+      return;
+    }
+    const qCount = (state.questionsByCode?.[code] || []).length;
+    const defaultRoom = duelCodeForTest(code);
+    const canDuel = Boolean(sb && session.username && session.role !== 'guest');
+
+    openModal(`
+      <div class="modal-head">
+        <div>
+          <h3>Start ${escapeHtml(t.label)} <span class="pill">[${escapeHtml(t.code)}]</span></h3>
+          <div style="font-size:12px;color:var(--muted);">Test #${t.num} · ${escapeHtml(t.subject)} · ${qCount} Questions</div>
+        </div>
+        <button class="btn btn-sm" id="m-close">Close</button>
+      </div>
+      <div style="display:flex;flex-direction:column;gap:12px;font-size:13px;">
+        <div style="padding:12px;border-radius:10px;background:var(--surface-2);border:1px solid var(--border);">
+          <div><strong>Do you want to do a Live Duel for this test?</strong></div>
+          <div style="color:var(--muted);margin-top:4px;font-size:12.5px;">
+            If yes, we will wait <strong>25 seconds</strong> for your rival to join room <strong>${escapeHtml(defaultRoom)}</strong>. As soon as your rival joins, a synchronized <strong>7-second countdown</strong> starts both players live.
+          </div>
+          ${!canDuel ? '<div style="margin-top:8px;color:#b45309;font-size:12px;font-weight:700;">Note: Supabase Cloud Link &amp; signed-in user required for Live Duel. You can still start Solo Mode.</div>' : ''}
+        </div>
+        <div class="field" style="margin-top:0;">
+          <label for="pre-duel-room-in">Duel Room Code (optional custom code)</label>
+          <input id="pre-duel-room-in" type="text" value="${escapeHtml(defaultRoom)}" placeholder="SFG-L1-${escapeHtml(t.code)}" />
+        </div>
+        <div style="display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;">
+          <button class="btn" id="pre-solo-btn">Start Solo Mode</button>
+          <button class="btn btn-gold" id="pre-duel-btn" ${!canDuel ? 'disabled' : ''}>Yes, Enter Live Duel (25s Wait)</button>
+        </div>
+      </div>
+    `);
+    $('m-close').addEventListener('click', () => { clearLobbyTimers(); closeModal(); });
+    $('pre-solo-btn').addEventListener('click', () => {
+      clearLobbyTimers();
+      closeModal();
+      enterTestWorkspaceDirectly(code, 'solo', '');
+    });
+    $('pre-duel-btn')?.addEventListener('click', () => {
+      const roomCode = normalizeDuelCode($('pre-duel-room-in')?.value || defaultRoom) || defaultRoom;
+      startPreTestDuelLobby(code, roomCode);
+    });
+  };
+
+  async function startPreTestDuelLobby(testCode, roomCode) {
+    clearLobbyTimers();
+    const t = SCHEDULE.find((x) => x.code === testCode);
+    state.duelCode = roomCode;
+    liveDuelRows = {};
+    duelRemoteAnswersByUser = {};
+    if (duelChannel && sb) { try { sb.removeChannel(duelChannel); } catch {} duelChannel = null; }
+    if (duelRoomChannel && sb) { try { sb.removeChannel(duelRoomChannel); } catch {} duelRoomChannel = null; }
+
+    _lobbyPhase = 'waiting';
+    _lobbyTargetEndMs = Date.now() + 25000;
+
+    openModal(`
+      <div class="modal-head">
+        <div>
+          <h3>Live Duel Lobby — ${escapeHtml(t?.label || testCode)}</h3>
+          <div style="font-size:12px;color:var(--muted);">Test #${t?.num || '—'} [${escapeHtml(testCode)}] · Room: <strong>${escapeHtml(roomCode)}</strong></div>
+        </div>
+        <button class="btn btn-sm" id="lobby-cancel-btn">Cancel</button>
+      </div>
+      <div style="text-align:center;padding:18px 10px;">
+        <div id="lobby-status-lbl" style="font-size:14px;font-weight:700;margin-bottom:8px;">Waiting for rival to join room...</div>
+        <div id="lobby-timer-num" style="font-size:52px;font-weight:900;color:var(--accent-gold);line-height:1;">25</div>
+        <div style="font-size:12px;color:var(--muted);margin-top:8px;">Share this room code with your rival:</div>
+        <div class="duel-code-box" style="margin-top:10px;justify-content:center;gap:14px;">
+          <span>${escapeHtml(roomCode)}</span>
+          <button class="btn btn-sm btn-primary" id="lobby-copy-code">Copy</button>
+        </div>
+        <div id="lobby-fallback-actions" class="hidden" style="margin-top:16px;display:flex;justify-content:center;gap:8px;flex-wrap:wrap;">
+          <button class="btn btn-gold" id="lobby-retry-btn">Retry 25s Wait</button>
+          <button class="btn btn-primary" id="lobby-solo-btn">Start Solo Now</button>
+        </div>
+      </div>
+    `);
+
+    $('lobby-cancel-btn').addEventListener('click', () => { clearLobbyTimers(); closeModal(); });
+    $('lobby-copy-code').addEventListener('click', () => {
+      navigator.clipboard?.writeText(roomCode);
+      $('lobby-copy-code').textContent = 'Copied!';
+    });
+    $('lobby-retry-btn').addEventListener('click', () => startPreTestDuelLobby(testCode, roomCode));
+    $('lobby-solo-btn').addEventListener('click', () => {
+      clearLobbyTimers();
+      closeModal();
+      enterTestWorkspaceDirectly(testCode, 'solo', '');
+    });
+
+    await ensureDuelRoomCloud(testCode, roomCode);
+    await pushLiveDuelProgress(testCode, 0, getDuelQuestionCount(testCode), 0, 0, 0, false, {});
+    subscribeDuelRealtime();
+
+    const begin7sCountdown = (targetMs) => {
+      if (_lobbyPhase === 'countdown') return;
+      _lobbyPhase = 'countdown';
+      clearInterval(_lobbyPollTimer);
+      _lobbyTargetEndMs = targetMs || (Date.now() + 7000);
+      const st = $('lobby-status-lbl');
+      if (st) st.textContent = 'Rival joined! Starting Live Duel in...';
+      $('lobby-fallback-actions')?.classList.add('hidden');
+      clearInterval(_lobbyWaitTimer);
+      const tick7 = () => {
+        const left = Math.max(0, Math.ceil((_lobbyTargetEndMs - Date.now()) / 1000));
+        const num = $('lobby-timer-num');
+        if (num) num.textContent = left > 0 ? String(left) : 'GO!';
+        if (left <= 0) {
+          clearLobbyTimers();
+          closeModal();
+          enterTestWorkspaceDirectly(testCode, 'duel', roomCode);
+        }
+      };
+      tick7();
+      _lobbyWaitTimer = setInterval(tick7, 250);
+    };
+
+    const isFreshRival = (row) => {
+      if (!row || !row.username) return false;
+      const isMe = String(row.username).toLowerCase() === getDuelActorName().toLowerCase();
+      if (isMe) return false;
+      if (row.submitted) return false;
+      if (normalizeDuelCode(row.room_code || '') !== roomCode) return false;
+      const ageMs = Date.now() - Date.parse(row.updated_at || '');
+      return !Number.isNaN(ageMs) && ageMs < 25000;
+    };
+
+    // Poll every 1.2s for fresh rival heartbeat
+    _lobbyPollTimer = setInterval(async () => {
+      if (_lobbyPhase !== 'waiting' || document.hidden) return;
+      await fetchLiveDuelSnapshot();
+      const rival = Object.values(liveDuelRows || {}).find(isFreshRival);
+      if (rival) {
+        begin7sCountdown(Date.now() + 7000);
+      }
+    }, 1200);
+
+    // 25s absolute-timestamp wait timer
+    const tick25 = () => {
+      if (_lobbyPhase !== 'waiting') return;
+      const left = Math.max(0, Math.ceil((_lobbyTargetEndMs - Date.now()) / 1000));
+      const num = $('lobby-timer-num');
+      if (num) num.textContent = String(left);
+      if (left <= 0) {
+        clearInterval(_lobbyWaitTimer);
+        clearInterval(_lobbyPollTimer);
+        const st = $('lobby-status-lbl');
+        if (st) st.textContent = 'No rival joined in 25 seconds.';
+        $('lobby-fallback-actions')?.classList.remove('hidden');
+      }
+    };
+    tick25();
+    _lobbyWaitTimer = setInterval(tick25, 250);
+
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden && _lobbyPhase === 'waiting') tick25();
+    }, { once: true });
+  }
+
+  // Online-only Repractice History (NEVER stored in localStorage)
+  async function recordOnlineRepractice(testCode, score, right, wrong, blank, total) {
+    if (!sb || !session.username || session.role === 'guest') {
+      showSyncToast('Repractice is online-only: link Supabase to record it.');
+      return;
+    }
+    const t = SCHEDULE.find((x) => x.code === testCode);
+    const entry = {
+      id: `rep_${session.username.toLowerCase()}_${testCode}_${Date.now()}`,
+      test_num: t?.num || 0,
+      test_code: String(testCode),
+      test_label: t?.label || `Test ${testCode}`,
+      subject: t?.subject || '',
+      username: getDuelActorName(),
+      mode: 'Repractice',
+      room_code: '', // Strictly no room code for repractice
+      score: Number(score),
+      right, wrong, blank, total,
+      recorded_at: new Date().toISOString()
+    };
+    window._onlineRepracticeHistory.unshift(entry);
+    try {
+      await sb.from('sfg_portal_state').upsert({
+        id: `repractice_${session.username.toLowerCase()}_${testCode}_${Date.now()}`,
+        data: entry,
+        updated_at: new Date().toISOString()
+      });
+      showSyncToast('Repractice saved to online history (no room code).');
+    } catch (e) {
+      console.warn('Online repractice save error:', e);
+    }
+  }
+
+  async function pullOnlineRepracticeHistory() {
+    if (!sb || !session.username || session.role === 'guest') return [];
+    try {
+      const prefix = `repractice_${session.username.toLowerCase()}_`;
+      const { data, error } = await sb
+        .from('sfg_portal_state')
+        .select('id, data')
+        .like('id', `${prefix}%`);
+      if (error || !Array.isArray(data)) return [];
+      const rows = data.map((r) => r?.data).filter(Boolean);
+      rows.sort((a, b) => String(b.recorded_at || '').localeCompare(String(a.recorded_at || '')));
+      window._onlineRepracticeHistory = rows;
+      return rows;
+    } catch (e) {
+      console.warn('Online repractice pull error:', e);
+      return [];
+    }
+  }
+
+  // Override repracticeTest so it uses NO room code and marks mode='repractice'
+  repracticeTest = function(code) {
+    const t = SCHEDULE.find((x) => x.code === code);
+    if (!t) return;
+    const qCount = (state.questionsByCode?.[code] || []).length || 50;
+    const secs = qCount * getSecondsPerQuestion(code);
+    if (!confirm(`Start Online Repractice for ${t.label} [${code}] (no room code, saved online only)?`)) return;
+    const prevAtt = state.attemptsByCode[code] || {};
+    const preservedWrong = Object.assign({}, prevAtt.initialWrong || {});
+    Object.keys(prevAtt.answers || {}).forEach((k) => {
+      const q = (state.questionsByCode?.[code] || [])[Number(k) - 1];
+      if (q && prevAtt.answers[k] && String(prevAtt.answers[k]).toLowerCase() !== String(q.answer || '').toLowerCase()) {
+        preservedWrong[k] = true;
+      }
+    });
+    state.attemptsByCode[code] = { answers: {}, conf: {}, flags: {}, elim: {}, initialWrong: preservedWrong, submitted: false, score: 0 };
+    try { localStorage.setItem(STORAGE_KEY, JSON.stringify(state)); } catch {}
+    enterTestWorkspaceDirectly(code, 'repractice', '');
+    clearInterval(examTimer);
+    timerRunning = false;
+    examSecondsLeft = secs;
+    paintTimerReadout();
+    startExamTimer();
+  };
+
+  // In-modal Submit Confirmation (replaces native confirm())
+  const _v6SubmitBtn = $('btn-submit-test');
+  if (_v6SubmitBtn) {
+    const newBtn = _v6SubmitBtn.cloneNode(true);
+    _v6SubmitBtn.parentNode.replaceChild(newBtn, _v6SubmitBtn);
+    newBtn.addEventListener('click', () => {
+      if (!activeTest) return;
+      const qs = state.questionsByCode?.[activeTest.code] || [];
+      if (!qs.length) return;
+      const att = ensureAttempt(activeTest.code);
+      const answered = Object.values(att.answers || {}).filter(Boolean).length;
+      const flagged = Object.values(att.flags || {}).filter(Boolean).length;
+      const unattempted = Math.max(0, qs.length - answered);
+      const m = String(Math.floor(examSecondsLeft / 60)).padStart(2, '0');
+      const s = String(examSecondsLeft % 60).padStart(2, '0');
+
+      openModal(`
+        <div class="modal-head">
+          <h3>Confirm Submission — ${escapeHtml(activeTest.label)}</h3>
+          <button class="btn btn-sm" id="m-close">Cancel</button>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(120px,1fr));gap:10px;margin-bottom:14px;">
+          <div class="stat-card"><h3>Answered</h3><div class="big" style="color:#15803d;">${answered}</div></div>
+          <div class="stat-card"><h3>Unattempted</h3><div class="big">${unattempted}</div></div>
+          <div class="stat-card"><h3>Flagged</h3><div class="big" style="color:#b45309;">${flagged}</div></div>
+          <div class="stat-card"><h3>Time Left</h3><div class="big">${m}:${s}</div></div>
+        </div>
+        <p style="font-size:12.5px;color:var(--muted);margin-top:0;">
+          Mode: <strong>${escapeHtml(_currentRunMode.toUpperCase())}</strong>
+          ${_currentRunMode === 'duel' ? ` · Room Code: <strong>${escapeHtml(_currentRunRoomCode)}</strong>` : (_currentRunMode === 'repractice' ? ' · Saved online only (no room code)' : '')}
+        </p>
+        <div style="display:flex;justify-content:flex-end;gap:8px;">
+          <button class="btn" id="conf-cancel">Keep Writing</button>
+          <button class="btn btn-primary" id="conf-submit" style="background:#15803d;border-color:#15803d;color:#fff;">Submit &amp; Analyze</button>
+        </div>
+      `);
+      $('m-close').addEventListener('click', closeModal);
+      $('conf-cancel').addEventListener('click', closeModal);
+      $('conf-submit').addEventListener('click', () => {
+        closeModal();
+        finalizeTestSubmission(true);
+      });
+    });
+  }
+
+  // Record online-only repractice on submission when _currentRunMode === 'repractice'
+  const _v6Finalize = finalizeTestSubmission;
+  finalizeTestSubmission = function(isAuto = false) {
+    if (_currentRunMode === 'repractice' && activeTest) {
+      const qs = state.questionsByCode?.[activeTest.code] || [];
+      const att = ensureAttempt(activeTest.code);
+      let r = 0, w = 0, b = 0;
+      qs.forEach((q, i) => {
+        const u = (att.answers[i + 1] || '').toLowerCase();
+        const k = (q.answer || '').toLowerCase();
+        if (!u) b++; else if (k && u === k) r++; else if (k) w++;
+      });
+      const sc = +(r * 2 - (w * 2) / 3).toFixed(2);
+      recordOnlineRepractice(activeTest.code, sc, r, w, b, qs.length);
+    }
+    return _v6Finalize(isAuto);
+  };
+
+  // Enrich History Modal with Online Repractice History + Room Code column
+  const _v6OpenHistoryModal = openHistoryModal;
+  openHistoryModal = async function(filterSubject = null, filterCode = null) {
+    await pullOnlineRepracticeHistory();
+    _v6OpenHistoryModal(filterSubject, filterCode);
+    const list = (window._onlineRepracticeHistory || []).filter((r) => {
+      if (filterCode) return String(r.test_code) === String(filterCode);
+      if (filterSubject) return r.subject === filterSubject;
+      return true;
+    });
+    const mBox = $('modal-box');
+    if (mBox && list.length) {
+      const wrap = document.createElement('div');
+      wrap.style.cssText = 'margin-top:14px;padding-top:12px;border-top:1px solid var(--border);';
+      wrap.innerHTML = `
+        <h4 style="margin:0 0 8px;font-size:13px;">Online Repractice History (No Room Code · Cloud Only)</h4>
+        <div style="overflow-x:auto;">
+          <table class="tbl">
+            <thead><tr><th>Test #</th><th>Test</th><th>Score</th><th>R / W / B</th><th>Recorded</th></tr></thead>
+            <tbody>
+              ${list.map((r) => `<tr>
+                <td>#${r.test_num || '—'}</td>
+                <td><strong>${escapeHtml(r.test_label)}</strong> <span class="pill">[${escapeHtml(r.test_code)}]</span></td>
+                <td><strong>${r.score}</strong></td>
+                <td>${r.right} / ${r.wrong} / ${r.blank}</td>
+                <td>${escapeHtml(new Date(r.recorded_at).toLocaleString())}</td>
+              </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>`;
+      mBox.appendChild(wrap);
+    }
+  };
 
 })();
 </script>
